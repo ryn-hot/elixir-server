@@ -87,7 +87,7 @@ async fn main() -> anyhow::Result<()> {
     // Load environment variables from the closest .env, walking up to repo root.
     load_env();
 
-    let settings = Settings::load().context("failed to load configuration")?;
+    let mut settings = Settings::load().context("failed to load configuration")?;
     telemetry::init_tracing(&settings.telemetry).context("failed to initialize tracing")?;
     metrics::init_metrics();
     ensure_runtime_directories(&settings)
@@ -103,8 +103,26 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("database migrations failed")?;
 
+    // The key set in the configuration, or the server's own key file; never
+    // a text from the source. The password-reset command resolves it alike.
+    elixir_server::auth::signing_key::resolve_signing_key(&mut settings)
+        .context("failed to prepare the sign-in signing key")?;
     let auth_service =
         AuthService::new(settings.auth.clone()).context("failed to initialize auth service")?;
+    if let Some(code) = elixir_server::auth::first_account::prepare_first_account_setup_code(
+        &database.pool,
+        &auth_service,
+        settings.auth.signup,
+    )
+    .await
+    .context("failed to prepare the first account's set-up code")?
+    {
+        // To this terminal only, once; never through the logger.
+        println!(
+            "{}",
+            elixir_server::auth::first_account::setup_code_announcement(&code)
+        );
+    }
     let extension_sources_dir = PathBuf::from(&settings.extensions.bundled_dir)
         .parent()
         .map(Path::to_path_buf)

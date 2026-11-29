@@ -41,7 +41,7 @@ use crate::{
     config::{
         AuthConfig, ClassifierConfig, DatabaseConfig, LibraryConfig, MediaInteractionsConfig,
         PlaybackRemotePolicyOverride, RunEnvironment, SecretsConfig, ServerConfig, Settings,
-        TelemetryConfig,
+        SignupMode, TelemetryConfig,
     },
     db::Database,
     db::models::{
@@ -86,7 +86,13 @@ pub(crate) fn test_settings_with_db() -> Settings {
         },
         library: LibraryConfig::default(),
         extensions: crate::config::ExtensionsConfig::default(),
-        auth: AuthConfig::default(),
+        // The shared fixture signs up through the route, often more than
+        // once: open sign-up, as before `first_account` became the default.
+        // The tests of the first account's set-up code use the default.
+        auth: AuthConfig {
+            signup: SignupMode::Open,
+            ..AuthConfig::default()
+        },
         secrets: SecretsConfig {
             master_key: Some(master_key),
         },
@@ -8805,7 +8811,7 @@ async fn signup_and_password_reset_flow() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let state = AppState::new(
         settings,
         database,
         auth_service,
@@ -8814,7 +8820,8 @@ async fn signup_and_password_reset_flow() -> Result<()> {
         linkers,
         artwork,
         secrets,
-    ));
+    );
+    let app = router(state.clone());
 
     let rejected_signup = app
         .clone()
@@ -8903,16 +8910,20 @@ async fn signup_and_password_reset_flow() -> Result<()> {
     let reset_bytes = body::to_bytes(reset_start_resp.into_body(), 1_048_576).await?;
     let reset_json: Value = serde_json::from_slice(&reset_bytes)?;
     assert_eq!(reset_status, StatusCode::OK);
-    let token = reset_json
-        .get("token")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    assert!(!token.is_empty());
+    // The start hands nothing back; the code comes from the server's own
+    // command, which calls this library function.
+    assert_eq!(reset_json, json!({"status": "accepted"}));
+    let issued = crate::auth::password_reset::issue_password_reset_code(
+        &state.db_pool,
+        &state.auth_service,
+        "newuser@example.com",
+    )
+    .await?
+    .context("a reset code for the account")?;
 
     // Complete reset
     let complete_body = serde_json::json!({
-        "token": token,
+        "token": issued.code.display(),
         "new_password": "newstrongpassword"
     });
     let complete_resp = app
@@ -8973,6 +8984,459 @@ async fn signup_and_password_reset_flow() -> Result<()> {
         .await?;
     assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
 
+    Ok(())
+}
+
+/// Settings for the sign-up and reset tests: the default sign-up mode
+/// (`first_account`) on a database in memory of its own.
+fn auth_door_settings() -> Settings {
+    let mut settings = test_settings_with_db();
+    settings.database.url = format!(
+        "sqlite:file:http-auth-doors-{}?mode=memory&cache=shared",
+        Uuid::new_v4()
+    );
+    settings.auth = AuthConfig::default();
+    settings
+}
+
+async fn auth_door_app(settings: Settings) -> Result<(AppState, Router)> {
+    let database = Database::connect(&settings.database).await?;
+    database.run_migrations().await?;
+    let auth_service = AuthService::new(settings.auth.clone())?;
+    let metadata = MetadataService::new(crate::config::MetadataConfig::default())?;
+    let linkers = LinkerService::new(settings.classifier.clone())?;
+    let artwork = test_artwork_service(&settings)?;
+    let secrets = SecretsManager::from_settings(&settings)?;
+    let state = AppState::new(
+        settings,
+        database,
+        auth_service,
+        ExtensionManager::new(),
+        metadata,
+        linkers,
+        artwork,
+        secrets,
+    );
+    Ok((state.clone(), router(state)))
+}
+
+async fn auth_door_post(app: &Router, uri: &str, payload: Value) -> Result<(StatusCode, Value)> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))?,
+        )
+        .await?;
+    let status = response.status();
+    let bytes = body::to_bytes(response.into_body(), 1_048_576).await?;
+    let payload = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)?
+    };
+    Ok((status, payload))
+}
+
+async fn auth_door_count(state: &AppState, table: &str) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar::<_, i64>(&format!("SELECT CAST(COUNT(*) AS BIGINT) FROM {table}"))
+            .fetch_one(&state.db_pool)
+            .await?,
+    )
+}
+
+fn assert_auth_door_code_form(code: &str) {
+    let groups = code.split('-').collect::<Vec<_>>();
+    assert_eq!(groups.len(), 3, "three groups of four: {}", groups.len());
+    for group in groups {
+        assert_eq!(group.len(), 4);
+        assert!(
+            group
+                .bytes()
+                .all(|byte| b"23456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&byte))
+        );
+    }
+}
+
+#[tokio::test]
+async fn signup_first_account_needs_the_setup_code_then_signup_is_closed() -> Result<()> {
+    let settings = auth_door_settings();
+    assert_eq!(settings.auth.signup, SignupMode::FirstAccount);
+    let (state, app) = auth_door_app(settings).await?;
+    let code = crate::auth::one_time_code::OneTimeCode::generate();
+    state.auth_service.install_setup_code(&code);
+    let signup = "/api/v1/auth/signup";
+    let email = "first-owner@example.test";
+    let password = "first-owner-password";
+
+    // With no account, the fields' own refusal comes before the code's.
+    let (status, blank) = auth_door_post(
+        &app,
+        signup,
+        json!({"email": "  ", "password": password}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(blank["code"], "bad_request");
+    let (status, short) =
+        auth_door_post(&app, signup, json!({"email": email, "password": "short"})).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(short["code"], "bad_request");
+
+    for missing in [
+        json!({"email": email, "password": password}),
+        json!({"email": email, "password": password, "setup_code": ""}),
+        json!({"email": email, "password": password, "setup_code": "   "}),
+    ] {
+        let (status, refused) = auth_door_post(&app, signup, missing).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["code"], "setup_code_required");
+        assert!(refused["message"].as_str().is_some_and(|text| !text.is_empty()));
+    }
+    let mut wrong = crate::auth::one_time_code::OneTimeCode::generate();
+    while wrong == code {
+        wrong = crate::auth::one_time_code::OneTimeCode::generate();
+    }
+    for wrong_code in [wrong.display(), "not-a-code".to_string()] {
+        let (status, refused) = auth_door_post(
+            &app,
+            signup,
+            json!({"email": email, "password": password, "setup_code": wrong_code}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["code"], "setup_code_wrong");
+    }
+    assert_eq!(auth_door_count(&state, "users").await?, 0);
+    assert!(state.auth_service.setup_code_pending());
+
+    // The right code, typed as a person may: lower case, spaces for dashes.
+    let typed = code.display().to_lowercase().replace('-', " ");
+    let (status, created) = auth_door_post(
+        &app,
+        signup,
+        json!({"email": email, "password": password, "setup_code": typed}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert!(created["access_token"].as_str().is_some());
+    assert_eq!(auth_door_count(&state, "users").await?, 1);
+    assert!(!state.auth_service.setup_code_pending());
+
+    // Closed, whatever is sent, alike for a new and an existing email.
+    let mut closed_bodies = Vec::new();
+    for attempt in [
+        json!({"email": "second@example.test", "password": "second-password", "setup_code": code.display()}),
+        json!({"email": "second@example.test", "password": "second-password"}),
+        json!({"email": email, "password": password, "setup_code": code.display()}),
+        json!({"email": email, "password": password}),
+        json!({"email": "", "password": ""}),
+    ] {
+        let (status, refused) = auth_door_post(&app, signup, attempt).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["code"], "signup_closed");
+        closed_bodies.push(refused);
+    }
+    assert!(closed_bodies.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_eq!(auth_door_count(&state, "users").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn signup_first_account_two_racing_signups_make_one_account() -> Result<()> {
+    let directory = tempdir()?;
+    let mut settings = auth_door_settings();
+    settings.database = DatabaseConfig {
+        url: format!(
+            "sqlite://{}",
+            directory.path().join("first-account-race.sqlite").display()
+        ),
+        max_connections: 4,
+        connect_timeout_seconds: 5,
+    };
+    let (state, app) = auth_door_app(settings).await?;
+    let code = crate::auth::one_time_code::OneTimeCode::generate();
+    state.auth_service.install_setup_code(&code);
+    let first = auth_door_post(
+        &app,
+        "/api/v1/auth/signup",
+        json!({"email": "race-a@example.test", "password": "race-password-a", "setup_code": code.display()}),
+    );
+    let second = auth_door_post(
+        &app,
+        "/api/v1/auth/signup",
+        json!({"email": "race-b@example.test", "password": "race-password-b", "setup_code": code.display()}),
+    );
+    let (first, second) = tokio::join!(first, second);
+    let answers = [first?, second?];
+    let made = answers
+        .iter()
+        .filter(|(status, _)| *status == StatusCode::OK)
+        .count();
+    let closed = answers
+        .iter()
+        .filter(|(status, body)| {
+            *status == StatusCode::FORBIDDEN && body["code"] == "signup_closed"
+        })
+        .count();
+    assert_eq!((made, closed), (1, 1), "{answers:?}");
+    assert_eq!(auth_door_count(&state, "users").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn signup_open_mode_takes_any_number_of_accounts_as_today() -> Result<()> {
+    let mut settings = auth_door_settings();
+    settings.auth.signup = SignupMode::Open;
+    let (state, app) = auth_door_app(settings).await?;
+    assert!(!state.auth_service.setup_code_pending());
+    for email in ["open-a@example.test", "open-b@example.test"] {
+        let (status, created) = auth_door_post(
+            &app,
+            "/api/v1/auth/signup",
+            json!({"email": email, "password": "open-password"}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{created}");
+    }
+    let (status, duplicate) = auth_door_post(
+        &app,
+        "/api/v1/auth/signup",
+        json!({"email": "open-a@example.test", "password": "open-password"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(duplicate["code"], "conflict");
+    assert_eq!(auth_door_count(&state, "users").await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn signup_setup_code_is_made_only_for_a_server_without_accounts_in_first_account_mode()
+-> Result<()> {
+    use crate::auth::first_account::{prepare_first_account_setup_code, setup_code_announcement};
+    let (state, _app) = auth_door_app(auth_door_settings()).await?;
+    let pool = &state.db_pool;
+    let auth = &state.auth_service;
+
+    assert!(
+        prepare_first_account_setup_code(pool, auth, SignupMode::Open)
+            .await?
+            .is_none()
+    );
+    assert!(!auth.setup_code_pending());
+
+    let code = prepare_first_account_setup_code(pool, auth, SignupMode::FirstAccount)
+        .await?
+        .context("a set-up code for a server without accounts")?;
+    assert_auth_door_code_form(&code.display());
+    assert!(auth.setup_code_pending());
+    assert!(auth.setup_code_matches(&code.display()));
+    let line = setup_code_announcement(&code);
+    assert!(line.contains(&code.display()));
+    assert!(line.contains("first account"), "{line}");
+    assert!(!line.contains('\n'));
+    assert!(!line.contains('\u{2014}'));
+
+    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'fixture')")
+        .bind(Uuid::new_v4().to_string())
+        .bind("existing@example.test")
+        .execute(pool)
+        .await?;
+    auth.clear_setup_code();
+    assert!(
+        prepare_first_account_setup_code(pool, auth, SignupMode::FirstAccount)
+            .await?
+            .is_none()
+    );
+    assert!(!auth.setup_code_pending());
+    Ok(())
+}
+
+#[tokio::test]
+async fn password_reset_start_answers_alike_and_hands_back_no_code() -> Result<()> {
+    let mut settings = auth_door_settings();
+    settings.auth.signup = SignupMode::Open;
+    let (state, app) = auth_door_app(settings).await?;
+    let (status, _) = auth_door_post(
+        &app,
+        "/api/v1/auth/signup",
+        json!({"email": "known@example.test", "password": "known-password"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    for email in [
+        "known@example.test",
+        " KNOWN@example.test ",
+        "nobody@example.test",
+    ] {
+        let (status, answer) =
+            auth_door_post(&app, "/api/v1/auth/reset/start", json!({"email": email})).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer, json!({"status": "accepted"}));
+    }
+    assert_eq!(auth_door_count(&state, "password_resets").await?, 0);
+    let (status, blank) =
+        auth_door_post(&app, "/api/v1/auth/reset/start", json!({"email": "  "})).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(blank["code"], "bad_request");
+    Ok(())
+}
+
+#[tokio::test]
+async fn password_reset_code_from_the_command_path_completes_a_reset_through_the_router()
+-> Result<()> {
+    use crate::auth::{
+        password_reset::issue_password_reset_code, signing_key::resolve_signing_key,
+    };
+    let directory = tempdir()?;
+    let storage_root = directory.path().join("extensions").display().to_string();
+    // The server's start: no key set, so it reads or makes its key file.
+    let mut settings = auth_door_settings();
+    settings.auth.signup = SignupMode::Open;
+    settings.auth.access_token_secret = String::new();
+    settings.extensions.storage_root = storage_root.clone();
+    resolve_signing_key(&mut settings)?;
+    let (state, app) = auth_door_app(settings).await?;
+    let (status, created) = auth_door_post(
+        &app,
+        "/api/v1/auth/signup",
+        json!({"email": "reset-owner@example.test", "password": "old-owner-password"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let old_refresh = created["refresh_token"].as_str().unwrap().to_string();
+
+    // The command: settings of its own, the same key resolution, the same
+    // database.
+    let mut command_settings = Settings::default();
+    command_settings.auth.access_token_secret = String::new();
+    command_settings.extensions.storage_root = storage_root;
+    resolve_signing_key(&mut command_settings)?;
+    let command_auth = AuthService::new(command_settings.auth.clone())?;
+    let issued =
+        issue_password_reset_code(&state.db_pool, &command_auth, " Reset-Owner@Example.test ")
+            .await?
+            .context("a reset code for the account")?;
+    assert_auth_door_code_form(&issued.code.display());
+    let lifetime = issued.expires_at - chrono::Utc::now();
+    assert!(lifetime <= chrono::Duration::minutes(15));
+    assert!(lifetime > chrono::Duration::minutes(14));
+
+    let typed = issued.code.display().to_lowercase().replace('-', " ");
+    let (status, completed) = auth_door_post(
+        &app,
+        "/api/v1/auth/reset/complete",
+        json!({"token": typed, "new_password": "new-owner-password"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    let (status, _) = auth_door_post(
+        &app,
+        "/api/v1/auth/refresh",
+        json!({"refresh_token": old_refresh}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = auth_door_post(
+        &app,
+        "/api/v1/auth/login",
+        json!({"email": "reset-owner@example.test", "password": "new-owner-password"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = auth_door_post(
+        &app,
+        "/api/v1/auth/login",
+        json!({"email": "reset-owner@example.test", "password": "old-owner-password"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn password_reset_newer_code_ends_earlier_ones_and_used_or_old_codes_are_refused()
+-> Result<()> {
+    use crate::auth::password_reset::issue_password_reset_code;
+    let mut settings = auth_door_settings();
+    settings.auth.signup = SignupMode::Open;
+    let (state, app) = auth_door_app(settings).await?;
+    let email = "codes@example.test";
+    let (status, _) = auth_door_post(
+        &app,
+        "/api/v1/auth/signup",
+        json!({"email": email, "password": "codes-password"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let pool = &state.db_pool;
+    let auth = &state.auth_service;
+    let refusal = json!({"code": "bad_request", "message": "invalid token"});
+    let complete = |code: String| {
+        let app = app.clone();
+        async move {
+            auth_door_post(
+                &app,
+                "/api/v1/auth/reset/complete",
+                json!({"token": code, "new_password": "replacement-password"}),
+            )
+            .await
+        }
+    };
+
+    let first = issue_password_reset_code(pool, auth, email).await?.unwrap();
+    let second = issue_password_reset_code(pool, auth, email).await?.unwrap();
+    assert_eq!(
+        complete(first.code.display()).await?,
+        (StatusCode::BAD_REQUEST, refusal.clone()),
+        "an earlier code stops working when a newer one is made"
+    );
+    let (status, finished) = complete(second.code.display()).await?;
+    assert_eq!(status, StatusCode::OK, "{finished}");
+    assert_eq!(
+        complete(second.code.display()).await?,
+        (StatusCode::BAD_REQUEST, refusal.clone()),
+        "a used code"
+    );
+
+    let third = issue_password_reset_code(pool, auth, email).await?.unwrap();
+    sqlx::query("UPDATE password_resets SET expires_at = $1 WHERE used = FALSE")
+        .bind((chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339())
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        complete(third.code.display()).await?,
+        (StatusCode::BAD_REQUEST, refusal.clone()),
+        "an old code"
+    );
+    for not_a_code in ["", "not-a-code"] {
+        assert_eq!(
+            complete(not_a_code.to_string()).await?,
+            (StatusCode::BAD_REQUEST, refusal.clone())
+        );
+    }
+
+    // The database keeps a keyed fingerprint, never the code.
+    let stored: Vec<String> = sqlx::query_scalar("SELECT token FROM password_resets")
+        .fetch_all(pool)
+        .await?;
+    assert_eq!(stored.len(), 3);
+    for issued in [&first, &second, &third] {
+        for value in &stored {
+            assert!(!value.to_uppercase().contains(issued.code.normalized()));
+            assert!(!value.eq_ignore_ascii_case(&issued.code.display()));
+        }
+    }
+
+    assert!(
+        issue_password_reset_code(pool, auth, "nobody@example.test")
+            .await?
+            .is_none()
+    );
+    assert_eq!(auth_door_count(&state, "password_resets").await?, 3);
     Ok(())
 }
 

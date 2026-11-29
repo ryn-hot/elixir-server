@@ -147,7 +147,6 @@ impl Settings {
                 "auth.access_token_ttl_minutes",
                 default_access_token_ttl_minutes(),
             )?
-            .set_default("auth.access_token_secret", default_access_token_secret())?
             .set_default(
                 "auth.remembered_device_ttl_days",
                 default_remembered_device_ttl_days(),
@@ -536,7 +535,9 @@ impl Default for DatabaseConfig {
 
 #[derive(Clone, Deserialize)]
 pub struct AuthConfig {
-    #[serde(default = "default_access_token_secret")]
+    /// Empty when not set: the server then reads or makes its own key file
+    /// (`crate::auth::signing_key`) before the sign-in service starts.
+    #[serde(default)]
     pub access_token_secret: String,
     #[serde(default = "default_access_token_ttl_minutes")]
     pub access_token_ttl_minutes: u64,
@@ -550,6 +551,20 @@ pub struct AuthConfig {
     pub refresh_token_rotation: bool,
     #[serde(default = "default_require_recent_auth_seconds")]
     pub require_recent_auth_seconds: u64,
+    /// Who may make an account through `POST /api/v1/auth/signup`.
+    #[serde(default)]
+    pub signup: SignupMode,
+}
+
+/// `first_account` (the default): the first account needs the set-up code the
+/// server prints at its start, and sign-up is closed once an account exists.
+/// `open`: anyone who reaches the server may make any number of accounts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignupMode {
+    #[default]
+    FirstAccount,
+    Open,
 }
 
 impl Default for AuthConfig {
@@ -562,6 +577,7 @@ impl Default for AuthConfig {
             csrf_secret: None,
             refresh_token_rotation: true,
             require_recent_auth_seconds: default_require_recent_auth_seconds(),
+            signup: SignupMode::default(),
         }
     }
 }
@@ -586,15 +602,15 @@ impl fmt::Debug for AuthConfig {
                 "require_recent_auth_seconds",
                 &self.require_recent_auth_seconds,
             )
+            .field("signup", &self.signup)
             .finish()
     }
 }
 
 impl AuthConfig {
     pub(crate) fn validate(&self, environment: &RunEnvironment) -> Result<()> {
-        if self.access_token_secret.is_empty() {
-            anyhow::bail!("auth.access_token_secret must not be empty");
-        }
+        // An empty key is not set yet; production still demands its own.
+        crate::auth::signing_key::ensure_not_retired_built_in_key(&self.access_token_secret)?;
         if self.access_token_ttl_minutes == 0 {
             anyhow::bail!("auth.access_token_ttl_minutes must be positive");
         }
@@ -1142,9 +1158,17 @@ fn default_database_url() -> String {
     "sqlite://data/elixir.db".to_string()
 }
 
+/// No key is written in the source: with none set, the server reads or makes
+/// its own key file at its start (`crate::auth::signing_key`).
+#[cfg(not(test))]
 fn default_access_token_secret() -> String {
-    // Development-only default; should be overridden in production.
-    "dev-change-me-access-secret".to_string()
+    String::new()
+}
+
+/// Unit tests sign with a random key made once per test run.
+#[cfg(test)]
+fn default_access_token_secret() -> String {
+    crate::auth::signing_key::test_signing_key()
 }
 
 fn default_log_directives() -> String {
@@ -1611,6 +1635,22 @@ mod tests {
         assert!(!debug.contains(refresh_secret));
         assert!(!debug.contains(csrf_secret));
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn auth_signup_setting_defaults_to_first_account_and_reads_open() -> Result<()> {
+        let unset: AuthConfig = serde_json::from_value(serde_json::json!({}))?;
+        assert_eq!(unset.signup, SignupMode::FirstAccount);
+        assert_eq!(AuthConfig::default().signup, SignupMode::FirstAccount);
+        let open: AuthConfig = serde_json::from_value(serde_json::json!({"signup": "open"}))?;
+        assert_eq!(open.signup, SignupMode::Open);
+        let first: AuthConfig =
+            serde_json::from_value(serde_json::json!({"signup": "first_account"}))?;
+        assert_eq!(first.signup, SignupMode::FirstAccount);
+        assert!(
+            serde_json::from_value::<AuthConfig>(serde_json::json!({"signup": "anyone"})).is_err()
+        );
+        Ok(())
     }
 
     #[test]

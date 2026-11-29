@@ -1,6 +1,10 @@
+pub mod first_account;
 pub mod home_profiles;
+pub mod one_time_code;
+pub mod password_reset;
 pub mod revocation;
 pub mod sessions;
+pub mod signing_key;
 
 use std::{fmt, sync::Arc};
 
@@ -49,6 +53,8 @@ pub struct AuthService {
     decoding_key: DecodingKey,
     refresh_token_key: Arc<[u8]>,
     csrf_key: Arc<[u8]>,
+    reset_code_key: Arc<[u8]>,
+    setup_code: Arc<first_account::SetupCodeSlot>,
     revocation_notifier: AuthorizationRevocationNotifier,
     config: AuthConfig,
 }
@@ -73,6 +79,11 @@ impl fmt::Debug for AccessToken {
 
 impl AuthService {
     pub fn new(config: AuthConfig) -> Result<Self> {
+        if config.access_token_secret.is_empty() {
+            anyhow::bail!(
+                "no signing key is set: the server reads or makes its key file before the sign-in service starts"
+            );
+        }
         config.validate(&RunEnvironment::Development)?;
         let refresh_token_key = resolve_session_key(
             config.refresh_token_secret.as_deref(),
@@ -85,11 +96,20 @@ impl AuthService {
             b"elixir.auth.development.csrf-key.v1",
         );
 
+        // Derived for this purpose alone, so a stolen database gives no code.
+        let reset_code_key = resolve_session_key(
+            None,
+            &config.access_token_secret,
+            password_reset::RESET_CODE_KEY_DOMAIN,
+        );
+
         Ok(Self {
             encoding_key: EncodingKey::from_secret(config.access_token_secret.as_bytes()),
             decoding_key: DecodingKey::from_secret(config.access_token_secret.as_bytes()),
             refresh_token_key,
             csrf_key,
+            reset_code_key,
+            setup_code: Arc::new(first_account::SetupCodeSlot::default()),
             revocation_notifier: AuthorizationRevocationNotifier::new(),
             config,
         })

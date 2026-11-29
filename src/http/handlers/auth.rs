@@ -1,7 +1,7 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::{HeaderMap, HeaderValue, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -10,10 +10,14 @@ use uuid::Uuid;
 
 use crate::{
     auth::{
+        first_account::any_account_exists,
         home_profiles::{HomeMemberStatus, HomeProfileRepository, HomeRole, ProfileType},
+        one_time_code::{OneTimeCode, constant_time_eq},
         sessions::{AuthSessionError, LoginContext, LoginTokens},
     },
     authz::{AuthorizationRepository, Capability},
+    config::SignupMode,
+    db::DatabaseDriver,
     http::auth::{AccountAuthTransport, CurrentPrincipal},
     http::error::{ApiError, ApiResult},
     state::AppState,
@@ -93,6 +97,9 @@ pub struct SignupRequest {
     pub client_name: Option<String>,
     #[serde(default)]
     pub client_version: Option<String>,
+    /// The first account's set-up code (`auth.signup = first_account`).
+    #[serde(default)]
+    pub setup_code: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -156,10 +163,11 @@ pub struct PasswordResetStartRequest {
     pub email: String,
 }
 
+/// The same answer for every email: no code, nothing that says whether an
+/// account uses it. The code comes from the `password-reset` command.
 #[derive(Serialize)]
 pub struct PasswordResetStartResponse {
-    pub token: String,
-    pub expires_at: DateTime<Utc>,
+    pub status: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -221,10 +229,43 @@ pub async fn signup(
     headers: HeaderMap,
     Json(body): Json<SignupRequest>,
 ) -> ApiResult<Response> {
+    let first_account = state.settings.auth.signup == SignupMode::FirstAccount;
+    // Closed before any look at the fields, so the answer says nothing about
+    // which emails have accounts.
+    if first_account
+        && any_account_exists(&state.db_pool)
+            .await
+            .map_err(|error| database_error("check for an existing account", error))?
+    {
+        return Err(signup_closed());
+    }
     if body.email.trim().is_empty() || body.password.len() < 8 {
         return Err(ApiError::bad_request(
             "email required and password must be at least 8 characters",
         ));
+    }
+    if first_account {
+        let presented = body
+            .setup_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|code| !code.is_empty());
+        let Some(presented) = presented else {
+            return Err(ApiError::structured(
+                StatusCode::FORBIDDEN,
+                "setup_code_required",
+                "This server has no account yet. Type the set-up code shown on the server's computer when it started.",
+                None,
+            ));
+        };
+        if !state.auth_service.setup_code_matches(presented) {
+            return Err(ApiError::structured(
+                StatusCode::FORBIDDEN,
+                "setup_code_wrong",
+                "That set-up code is not right.",
+                None,
+            ));
+        }
     }
 
     let email = body.email.trim().to_lowercase();
@@ -243,18 +284,40 @@ pub async fn signup(
         .begin()
         .await
         .map_err(|error| database_error("begin account signup", error))?;
-    let insert_result =
+    let insert_result = if first_account {
+        // "No account exists" and the insert are one step: of two sign-ups
+        // that race, one makes the account and the other is refused.
+        if state.db_driver == DatabaseDriver::Postgres {
+            sqlx::query("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| database_error("lock accounts for the first account", error))?;
+        }
+        sqlx::query(
+            "INSERT INTO users (id, email, password_hash)
+             SELECT $1, $2, $3
+             WHERE NOT EXISTS (SELECT 1 FROM users)",
+        )
+        .bind(user_id.to_string())
+        .bind(&email)
+        .bind(password_hash)
+        .execute(&mut *transaction)
+        .await
+    } else {
         sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
             .bind(user_id.to_string())
             .bind(&email)
             .bind(password_hash)
             .execute(&mut *transaction)
-            .await;
-    if let Err(error) = insert_result {
-        if is_unique_violation(&error) {
+            .await
+    };
+    match insert_result {
+        Err(error) if is_unique_violation(&error) && !first_account => {
             return Err(ApiError::conflict("email already registered"));
         }
-        return Err(database_error("create signup account", error));
+        Err(error) => return Err(database_error("create signup account", error)),
+        Ok(written) if written.rows_affected() != 1 => return Err(signup_closed()),
+        Ok(_) => {}
     }
 
     let tokens = state
@@ -266,7 +329,19 @@ pub async fn signup(
         .commit()
         .await
         .map_err(|error| database_error("commit account signup", error))?;
+    if first_account {
+        state.auth_service.clear_setup_code();
+    }
     Ok(no_store_json(TokenResponse::from(&tokens)))
+}
+
+fn signup_closed() -> ApiError {
+    ApiError::structured(
+        StatusCode::FORBIDDEN,
+        "signup_closed",
+        "This server is not taking new accounts. Ask the person who runs it.",
+        None,
+    )
 }
 
 pub async fn refresh(
@@ -451,37 +526,12 @@ pub async fn select_profile(
 }
 
 pub async fn start_password_reset(
-    State(state): State<AppState>,
     Json(body): Json<PasswordResetStartRequest>,
 ) -> ApiResult<Response> {
-    let email = body.email.trim().to_lowercase();
-    if email.is_empty() {
+    if body.email.trim().is_empty() {
         return Err(ApiError::bad_request("email is required"));
     }
-    let user_id: Option<String> =
-        sqlx::query_scalar("SELECT id FROM users WHERE email = $1 LIMIT 1")
-            .bind(&email)
-            .fetch_optional(&state.db_pool)
-            .await
-            .map_err(|error| database_error("load password-reset account", error))?;
-
-    let token = Uuid::new_v4();
-    let expires_at = Utc::now() + chrono::Duration::minutes(15);
-    if let Some(uid) = user_id {
-        sqlx::query("INSERT INTO password_resets (id, user_id, token, expires_at, used) VALUES ($1, $2, $3, $4, FALSE)")
-            .bind(Uuid::new_v4().to_string())
-            .bind(uid)
-            .bind(token.to_string())
-            .bind(expires_at.to_rfc3339())
-            .execute(&state.db_pool)
-            .await
-            .map_err(|error| database_error("create password reset", error))?;
-    }
-
-    Ok(no_store_json(PasswordResetStartResponse {
-        token: token.to_string(),
-        expires_at,
-    }))
+    Ok(no_store_json(PasswordResetStartResponse { status: "accepted" }))
 }
 
 pub async fn complete_password_reset(
@@ -496,10 +546,21 @@ pub async fn complete_password_reset(
     #[derive(sqlx::FromRow)]
     struct ResetRow {
         user_id: String,
+        token: String,
         expires_at: String,
         used: i64,
     }
 
+    // A wrong, used or old code all get today's answer for a bad token.
+    let invalid_code = || ApiError::bad_request("invalid token");
+    let code = OneTimeCode::parse(&body.token).ok_or_else(invalid_code)?;
+    let fingerprint = state
+        .auth_service
+        .password_reset_fingerprint(&code)
+        .map_err(|error| {
+            tracing::error!(error = %error, "password-reset fingerprint failed");
+            ApiError::internal("authentication service unavailable")
+        })?;
     let new_hash = hash_password(&body.new_password)?;
     let mut transaction = state
         .db_pool
@@ -507,21 +568,23 @@ pub async fn complete_password_reset(
         .await
         .map_err(|error| database_error("begin password reset", error))?;
     let reset: Option<ResetRow> = sqlx::query_as::<_, ResetRow>(
-        "SELECT user_id, CAST(expires_at AS TEXT) as expires_at, CAST(CASE WHEN used THEN 1 ELSE 0 END AS BIGINT) as used FROM password_resets WHERE token = $1 LIMIT 1",
+        "SELECT user_id, token, CAST(expires_at AS TEXT) as expires_at, CAST(CASE WHEN used THEN 1 ELSE 0 END AS BIGINT) as used FROM password_resets WHERE token = $1 LIMIT 1",
     )
-    .bind(&body.token)
+    .bind(&fingerprint)
     .fetch_optional(&mut *transaction)
     .await
     .map_err(|error| database_error("load password reset", error))?;
 
-    let reset = reset.ok_or_else(|| ApiError::bad_request("invalid token"))?;
+    let reset = reset
+        .filter(|reset| constant_time_eq(reset.token.as_bytes(), fingerprint.as_bytes()))
+        .ok_or_else(invalid_code)?;
     if reset.used != 0 {
-        return Err(ApiError::bad_request("token already used"));
+        return Err(invalid_code());
     }
     let expires = parse_database_timestamp(&reset.expires_at)
         .ok_or_else(|| ApiError::internal("invalid password-reset expiration"))?;
     if Utc::now() >= expires {
-        return Err(ApiError::bad_request("token expired"));
+        return Err(invalid_code());
     }
 
     let claimed = sqlx::query(
@@ -529,12 +592,12 @@ pub async fn complete_password_reset(
          SET used = TRUE
          WHERE token = $1 AND used = FALSE",
     )
-    .bind(&body.token)
+    .bind(&fingerprint)
     .execute(&mut *transaction)
     .await
     .map_err(|error| database_error("claim password reset", error))?;
     if claimed.rows_affected() != 1 {
-        return Err(ApiError::bad_request("token already used"));
+        return Err(invalid_code());
     }
     let updated_user = sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
         .bind(&new_hash)
