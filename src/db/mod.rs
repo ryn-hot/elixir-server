@@ -375,8 +375,19 @@ fn sqlite_file_path(url: &str) -> Option<std::path::PathBuf> {
     let rest = url
         .strip_prefix("sqlite://")
         .or_else(|| url.strip_prefix("sqlite:"))?;
-    let path_part = rest.split('?').next().unwrap_or(rest).trim();
+    let (path_part, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let path_part = path_part.trim();
     if path_part.is_empty() || path_part.starts_with(":memory:") {
+        return None;
+    }
+    // `sqlite:file:NAME?mode=memory&cache=shared` (any order, any further
+    // parameters) is a shared database in memory: it has no file to make.
+    let in_memory = query.split('&').any(|pair| {
+        pair.split_once('=').is_some_and(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("mode") && value.trim().eq_ignore_ascii_case("memory")
+        })
+    });
+    if in_memory {
         return None;
     }
     let path = Path::new(path_part);
@@ -384,6 +395,98 @@ fn sqlite_file_path(url: &str) -> Option<std::path::PathBuf> {
         Some(path.to_path_buf())
     } else {
         Some(std::path::PathBuf::from(path_part))
+    }
+}
+
+#[cfg(test)]
+mod sqlite_address_tests {
+    use std::path::PathBuf;
+
+    use super::{Database, sqlite_file_path};
+    use crate::config::DatabaseConfig;
+
+    #[test]
+    fn s0_every_memory_address_form_names_no_file() {
+        for url in [
+            "sqlite::memory:",
+            "sqlite::memory:?cache=shared",
+            "sqlite://:memory:",
+            "sqlite://:memory:?mode=rwc",
+            "sqlite::memory",
+            "sqlite:",
+            "sqlite://",
+            "sqlite:file:auth-sessions-1234?mode=memory&cache=shared",
+            "sqlite:file:/tmp/o11-live-http-1234?mode=memory&cache=shared",
+            "sqlite:file:NAME?cache=shared&mode=memory",
+            "sqlite:file:NAME?MODE=Memory",
+            "sqlite:any?mode=memory",
+            "sqlite:any?mode=memory&mode=rw",
+            "sqlite://file:NAME?mode=memory&cache=shared",
+        ] {
+            assert_eq!(sqlite_file_path(url), None, "{url} must name no file");
+        }
+    }
+
+    #[test]
+    fn s0_a_real_file_address_still_names_its_file() {
+        let directory = tempfile::tempdir().expect("temporary folder");
+        let path = directory.path().join("nested").join("elixir.db");
+        let shown = path.display().to_string();
+        for url in [
+            format!("sqlite://{shown}"),
+            format!("sqlite:{shown}"),
+            format!("sqlite://{shown}?mode=rwc"),
+            format!("sqlite://{shown}?cache=shared&mode=rwc"),
+        ] {
+            assert_eq!(sqlite_file_path(&url), Some(path.clone()), "{url}");
+        }
+        assert_eq!(
+            sqlite_file_path("sqlite://data/elixir.db"),
+            Some(PathBuf::from("data/elixir.db"))
+        );
+    }
+
+    #[tokio::test]
+    async fn s0_connecting_to_a_shared_memory_address_leaves_no_file_behind() {
+        let directory = tempfile::tempdir().expect("temporary folder");
+        let name = format!("s0-no-stray-{}", uuid::Uuid::new_v4());
+        let nested = directory.path().join(&name);
+        let entries_named = |folder: &std::path::Path| -> Vec<String> {
+            std::fs::read_dir(folder)
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok())
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .filter(|entry| entry.contains(&name))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let current = std::env::current_dir().expect("current folder");
+        assert!(entries_named(&current).is_empty());
+
+        for url in [
+            format!("sqlite:file:{name}?mode=memory&cache=shared"),
+            format!("sqlite:file:{}?mode=memory&cache=shared", nested.display()),
+        ] {
+            let database = Database::connect(&DatabaseConfig {
+                url: url.clone(),
+                max_connections: 1,
+                connect_timeout_seconds: 5,
+            })
+            .await
+            .expect("connect to a database in memory");
+            sqlx::query("SELECT 1")
+                .execute(&database.pool)
+                .await
+                .expect("the database in memory answers");
+            database.pool.close().await;
+        }
+
+        assert_eq!(entries_named(&current), Vec::<String>::new());
+        assert!(!PathBuf::from(format!("file:{}", nested.display())).exists());
+        assert!(!nested.exists());
+        assert_eq!(entries_named(directory.path()), Vec::<String>::new());
     }
 }
 
