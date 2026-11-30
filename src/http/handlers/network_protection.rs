@@ -180,9 +180,8 @@ pub async fn import_wireguard(
     Json(request): Json<DownloadNetworkProfileImportRequest>,
 ) -> ApiResult<Json<DownloadNetworkProfileImportResponse>> {
     let marketplace_connection = request.purpose == VpnProfilePurpose::MarketplaceNetwork;
-    if request.purpose != VpnProfilePurpose::Downloads {
-        super::marketplace::authorize_network_configuration(&state, &principal?, &headers).await?;
-    }
+    // Every purpose, downloads' profiles too: the owner, the session and the cookie's CSRF.
+    super::marketplace::authorize_network_configuration(&state, &principal?, &headers).await?;
     let response = import_wireguard_profile(&state.db_pool, &state.secrets, request)
         .await
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
@@ -198,9 +197,8 @@ pub async fn import_openvpn(
     headers: HeaderMap,
     Json(request): Json<DownloadNetworkProfileImportRequest>,
 ) -> ApiResult<Json<DownloadNetworkProfileImportResponse>> {
-    if request.purpose != VpnProfilePurpose::Downloads {
-        super::marketplace::authorize_network_configuration(&state, &principal?, &headers).await?;
-    }
+    // Every purpose, downloads' profiles too: the owner, the session and the cookie's CSRF.
+    super::marketplace::authorize_network_configuration(&state, &principal?, &headers).await?;
     let response = import_openvpn_profile(&state.db_pool, &state.secrets, request)
         .await
         .map_err(|err| ApiError::bad_request(err.to_string()))?;

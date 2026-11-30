@@ -322,7 +322,8 @@ async fn public_target_route_requires_real_current_owner_and_only_returns_bounde
         (
             format!("/api/v1/marketplace/install/targets?token={token}"),
             bytes.clone(),
-            StatusCode::FORBIDDEN,
+            // A sign-in written in the address counts as none.
+            StatusCode::UNAUTHORIZED,
         ),
         (
             "/api/v1/marketplace/install/targets".into(),
@@ -336,7 +337,7 @@ async fn public_target_route_requires_real_current_owner_and_only_returns_bounde
         ),
     ] {
         let mut request = Request::post(path).header("content-type", "application/json");
-        if expected != StatusCode::FORBIDDEN {
+        if expected != StatusCode::UNAUTHORIZED {
             request = request.header("authorization", format!("Bearer {token}"));
         }
         assert_eq!(
@@ -649,7 +650,8 @@ async fn withdrawal_submission_is_private_owner_only_bounded_and_never_implicit_
             )
             .await?
             .status(),
-        StatusCode::FORBIDDEN
+        // A sign-in written in the address counts as none.
+        StatusCode::UNAUTHORIZED
     );
     let mut unconfirmed = input.clone();
     unconfirmed["accept_permanent_withdrawal"] = false.into();

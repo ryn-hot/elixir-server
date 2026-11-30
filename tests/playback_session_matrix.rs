@@ -12,7 +12,7 @@ use elixir_server::{
     auth::AuthService,
     config::{
         AuthConfig, ClassifierConfig, DatabaseConfig, LibraryConfig, RunEnvironment, SecretsConfig,
-        ServerConfig, Settings, TelemetryConfig,
+        ServerConfig, Settings, SignupMode, TelemetryConfig,
     },
     db::Database,
     extensions::ExtensionManager,
@@ -78,7 +78,11 @@ fn test_settings_with_db(_root: &Path) -> Settings {
         },
         library: LibraryConfig::default(),
         extensions: elixir_server::config::ExtensionsConfig::default(),
-        auth: AuthConfig::default(),
+        auth: AuthConfig {
+            // Each test signs its users up through the route, more than once.
+            signup: SignupMode::Open,
+            ..AuthConfig::default()
+        },
         secrets: SecretsConfig {
             master_key: Some(master_key),
         },
@@ -93,130 +97,33 @@ fn test_settings_with_db(_root: &Path) -> Settings {
     }
 }
 
-async fn create_playback_test_schema(pool: &sqlx::AnyPool) -> Result<()> {
-    for statement in [
-        "CREATE TABLE users (
-            id TEXT PRIMARY KEY,
-            email TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL,
-            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )",
-        "CREATE TABLE server_instances (
-            id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
-            device_name TEXT NOT NULL,
-            lan_addresses TEXT NOT NULL,
-            wan_direct_endpoint TEXT,
-            overlay_endpoint TEXT,
-            last_seen_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )",
-        "CREATE TABLE server_registry (
-            id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
-            server_id TEXT NOT NULL,
-            device_name TEXT NOT NULL,
-            lan_addresses TEXT NOT NULL,
-            wan_direct_endpoint TEXT,
-            overlay_endpoint TEXT,
-            status TEXT NOT NULL DEFAULT 'online',
-            last_seen_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )",
-        "CREATE TABLE media_items (
-            id TEXT PRIMARY KEY,
-            type TEXT NOT NULL,
-            external_ids TEXT,
-            title TEXT NOT NULL,
-            year INTEGER,
-            season INTEGER,
-            episode INTEGER,
-            runtime_seconds INTEGER,
-            metadata_json TEXT,
-            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )",
-        "CREATE TABLE movies (
-            id TEXT PRIMARY KEY,
-            title TEXT NOT NULL,
-            year INTEGER,
-            external_imdb TEXT,
-            external_tmdb TEXT,
-            metadata_json TEXT,
-            runtime_seconds INTEGER,
-            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )",
-        "CREATE TABLE media_files (
-            id TEXT PRIMARY KEY,
-            media_item_id TEXT NOT NULL,
-            source_config_id TEXT,
-            path TEXT NOT NULL UNIQUE,
-            size_bytes BIGINT,
-            container TEXT,
-            video_codec TEXT,
-            audio_codec TEXT,
-            width INTEGER,
-            height INTEGER,
-            bitrate_bps BIGINT,
-            hash TEXT,
-            scan_state TEXT NOT NULL DEFAULT 'ok',
-            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )",
-        "CREATE TABLE movie_files (
-            movie_id TEXT NOT NULL,
-            media_file_id TEXT NOT NULL,
-            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (movie_id, media_file_id)
-        )",
-        "CREATE TABLE external_subtitles (
-            id TEXT PRIMARY KEY,
-            media_file_id TEXT NOT NULL,
-            path TEXT NOT NULL,
-            language TEXT,
-            title TEXT,
-            format TEXT,
-            is_default BOOLEAN NOT NULL DEFAULT 0,
-            is_forced BOOLEAN NOT NULL DEFAULT 0,
-            is_hearing_impaired BOOLEAN NOT NULL DEFAULT 0,
-            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )",
-        "CREATE TABLE media_file_probes (
-            media_file_id TEXT PRIMARY KEY,
-            probe_version INTEGER NOT NULL,
-            ffprobe_version TEXT,
-            probe_status TEXT NOT NULL,
-            probed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            source_mtime_ms BIGINT,
-            source_size_bytes BIGINT,
-            normalized_json TEXT,
-            raw_json TEXT,
-            error TEXT,
-            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )",
-        "CREATE TABLE playback_sessions (
-            id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
-            server_id TEXT,
-            media_file_id TEXT NOT NULL,
-            mode TEXT NOT NULL,
-            state TEXT NOT NULL DEFAULT 'active',
-            network_type TEXT,
-            logical_position_seconds REAL NOT NULL DEFAULT 0,
-            duration_seconds INTEGER,
-            client_capabilities TEXT,
-            transcode_state TEXT,
-            token TEXT,
-            playback_plan_json TEXT,
-            job_state_json TEXT,
-            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )",
-    ] {
-        sqlx::query(statement).execute(pool).await?;
-    }
-    Ok(())
+/// Signs a user up through the route, as a person would, and returns its id and sign-in.
+async fn sign_up_user(app: &Router, state: &AppState, email: &str) -> Result<(Uuid, String)> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/signup")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"email": email, "password": "matrix-fixture-password"}).to_string(),
+                ))?,
+        )
+        .await?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "sign-up was refused: {}",
+        response.status()
+    );
+    let tokens: Value = serde_json::from_slice(&body::to_bytes(response.into_body(), 1 << 20).await?)?;
+    let token = tokens["access_token"]
+        .as_str()
+        .context("the sign-up answer has an access token")?
+        .to_owned();
+    let id: String = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+        .bind(email.to_lowercase())
+        .fetch_one(&state.db_pool)
+        .await?;
+    Ok((Uuid::parse_str(&id)?, token))
 }
 
 async fn setup_fixture(case: &MatrixCase) -> Result<PlaybackFixture> {
@@ -226,7 +133,8 @@ async fn setup_fixture(case: &MatrixCase) -> Result<PlaybackFixture> {
     (case.configure)(&mut settings);
 
     let database = Database::connect(&settings.database).await?;
-    create_playback_test_schema(&database.pool).await?;
+    // The server's own tables: a sign-in is now checked against its session in the database.
+    database.run_migrations().await?;
     let auth_service = AuthService::new(settings.auth.clone())?;
     let metadata = MetadataService::new(elixir_server::config::MetadataConfig::default())?;
     let linkers = LinkerService::new(settings.classifier.clone())?;
@@ -251,14 +159,8 @@ async fn setup_fixture(case: &MatrixCase) -> Result<PlaybackFixture> {
     tokio::fs::write(&file_path, b"0123456789").await?;
 
     let title = format!("Phase15 {}", case.name);
-    let user_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)")
-        .bind(user_id.to_string())
-        .bind(format!("phase15-{}@example.com", case.name))
-        .bind("hashed")
-        .execute(&state.db_pool)
-        .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let (_user_id, token) =
+        sign_up_user(&app, &state, &format!("phase15-{}@example.com", case.name)).await?;
 
     let item_id = Uuid::new_v4().to_string();
     let media_file_id = Uuid::new_v4().to_string();
@@ -359,7 +261,7 @@ async fn seed_media_probe(
         })
         .unwrap_or_default();
     let normalized = json!({
-        "probe_version": 1,
+        "probe_version": elixir_server::playback::probe::MEDIA_CAPABILITIES_PROBE_VERSION,
         "ffprobe_version": "phase15-fixture",
         "probe_status": "ok",
         "probe_error": null,
@@ -426,9 +328,10 @@ async fn seed_media_probe(
             (media_file_id, probe_version, ffprobe_version, probe_status, probed_at,
              source_mtime_ms, source_size_bytes, normalized_json, raw_json, error,
              created_at, updated_at)
-         VALUES (?, 1, 'phase15-fixture', 'ok', CURRENT_TIMESTAMP, ?, ?, ?, NULL, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+         VALUES (?, ?, 'phase15-fixture', 'ok', CURRENT_TIMESTAMP, ?, ?, ?, NULL, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
     )
     .bind(media_file_id)
+    .bind(elixir_server::playback::probe::MEDIA_CAPABILITIES_PROBE_VERSION)
     .bind(source_mtime_ms)
     .bind(source_size_bytes)
     .bind(normalized.to_string())
@@ -879,18 +782,8 @@ async fn direct_play_route_enforces_ranges_session_owner_end_and_expiry() -> Res
     )
     .await?;
 
-    let other_user = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)")
-        .bind(other_user.to_string())
-        .bind("phase15-other-owner@example.com")
-        .bind("hashed")
-        .execute(&fixture.state.db_pool)
-        .await?;
-    let other_token = fixture
-        .state
-        .auth_service
-        .issue_access_token(other_user)?
-        .token;
+    let (_other_user, other_token) =
+        sign_up_user(&fixture.app, &fixture.state, "phase15-other-owner@example.com").await?;
     assert_direct_status(
         &fixture.app,
         &other_token,
@@ -1111,18 +1004,8 @@ async fn direct_play_selected_external_subtitle_returns_scoped_sidecar_url() -> 
     )
     .await?;
 
-    let other_user = Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)")
-        .bind(other_user.to_string())
-        .bind("phase17-sidecar-other@example.com")
-        .bind("hashed")
-        .execute(&fixture.state.db_pool)
-        .await?;
-    let other_token = fixture
-        .state
-        .auth_service
-        .issue_access_token(other_user)?
-        .token;
+    let (_other_user, other_token) =
+        sign_up_user(&fixture.app, &fixture.state, "phase17-sidecar-other@example.com").await?;
     assert_direct_status(
         &fixture.app,
         &other_token,

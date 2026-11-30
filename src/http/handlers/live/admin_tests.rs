@@ -947,7 +947,7 @@ fn settings() -> Settings {
         },
         library: LibraryConfig::default(),
         extensions: crate::config::ExtensionsConfig::default(),
-        auth: AuthConfig::default(),
+        auth: AuthConfig { signup: crate::config::SignupMode::Open, ..AuthConfig::default() },
         secrets: SecretsConfig {
             master_key: Some(general_purpose::STANDARD.encode([31u8; 32])),
         },

@@ -326,7 +326,7 @@ impl LiveHttpRejection {
         self
     }
 
-    pub(super) fn from_auth_error(error: ApiError) -> Self {
+    pub(crate) fn from_auth_error(error: ApiError) -> Self {
         match error.into_response().status() {
             StatusCode::FORBIDDEN => Self::capability_required(),
             _ => Self::auth_required(),
@@ -1443,7 +1443,7 @@ mod tests {
             },
             library: LibraryConfig::default(),
             extensions: crate::config::ExtensionsConfig::default(),
-            auth: AuthConfig::default(),
+            auth: AuthConfig { signup: crate::config::SignupMode::Open, ..AuthConfig::default() },
             secrets: SecretsConfig {
                 master_key: Some(general_purpose::STANDARD.encode([13u8; 32])),
             },

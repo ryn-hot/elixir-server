@@ -6554,17 +6554,12 @@ pub async fn master_playlist(
                 &playlist_body,
                 &renditions,
                 session_token,
-                params.token.as_deref(),
                 params.ts.as_deref(),
             );
         }
     }
-    let playlist_body = rewrite_playlist_with_token(
-        &playlist_body,
-        session_token,
-        params.token.as_deref(),
-        params.ts.as_deref(),
-    );
+    let playlist_body =
+        rewrite_playlist_with_token(&playlist_body, session_token, params.ts.as_deref());
 
     let _ = touch_delivered_hls_playlist(&state.db_pool, &id).await;
     TRANSCODE_DURATION
@@ -6665,12 +6660,7 @@ pub async fn serve_segment(
                 .observe(segment_start_time.elapsed().as_secs_f64());
             ApiError::internal(e.to_string())
         })?;
-        let rewritten = rewrite_playlist_with_token(
-            &raw,
-            session_token,
-            params.token.as_deref(),
-            params.ts.as_deref(),
-        );
+        let rewritten = rewrite_playlist_with_token(&raw, session_token, params.ts.as_deref());
         SEGMENT_SERVED.with_label_values(&["ok"]).inc();
         PLAYBACK_SEGMENT_LATENCY
             .with_label_values(&["ok", artifact_kind])
@@ -6744,7 +6734,6 @@ pub struct SeekRequest {
 pub struct StreamQuery {
     pub session: Option<String>,
     pub sid: Option<String>,
-    pub token: Option<String>,
     pub ts: Option<String>,
 }
 
@@ -7312,20 +7301,19 @@ fn session_plan_uses_hardware(row: &AnyRow) -> bool {
 fn rewrite_playlist_with_token(
     content: &str,
     session_token: &str,
-    auth_token: Option<&str>,
     cache_bust: Option<&str>,
 ) -> String {
     content
         .lines()
         .map(|line| {
             if line.starts_with('#') {
-                return rewrite_hls_uri_attributes(line, session_token, auth_token, cache_bust);
+                return rewrite_hls_uri_attributes(line, session_token, cache_bust);
             }
             if line.trim().is_empty() {
                 return line.to_string();
             }
 
-            append_playback_query_params(line, session_token, auth_token, cache_bust)
+            append_playback_query_params(line, session_token, cache_bust)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -7478,7 +7466,6 @@ fn require_hls_attr(attrs: &[(String, String)], key: &str, expected: &str) -> Re
 fn rewrite_hls_uri_attributes(
     line: &str,
     session_token: &str,
-    auth_token: Option<&str>,
     cache_bust: Option<&str>,
 ) -> String {
     let mut rest = line;
@@ -7494,12 +7481,7 @@ fn rewrite_hls_uri_attributes(
         };
         let uri = &value_and_tail[..end_quote];
         if should_rewrite_playlist_uri(uri) {
-            rewritten.push_str(&append_playback_query_params(
-                uri,
-                session_token,
-                auth_token,
-                cache_bust,
-            ));
+            rewritten.push_str(&append_playback_query_params(uri, session_token, cache_bust));
         } else {
             rewritten.push_str(uri);
         }
@@ -7633,7 +7615,6 @@ fn inject_subtitle_media(
     content: &str,
     renditions: &[SubtitleRendition],
     session_token: &str,
-    auth_token: Option<&str>,
     cache_bust: Option<&str>,
 ) -> String {
     if renditions.is_empty() || content.contains("EXT-X-MEDIA:TYPE=SUBTITLES") {
@@ -7642,8 +7623,7 @@ fn inject_subtitle_media(
 
     let mut media_lines = Vec::new();
     for rendition in renditions {
-        let subtitle_url =
-            append_playback_query_params(&rendition.uri, session_token, auth_token, cache_bust);
+        let subtitle_url = append_playback_query_params(&rendition.uri, session_token, cache_bust);
 
         let mut attrs = vec![
             "TYPE=SUBTITLES".to_string(),
@@ -7708,17 +7688,9 @@ fn append_query_param(url: &str, key: &str, value: &str) -> String {
     format!("{url}{separator}{key}={value}")
 }
 
-fn append_playback_query_params(
-    url: &str,
-    session_token: &str,
-    auth_token: Option<&str>,
-    cache_bust: Option<&str>,
-) -> String {
+fn append_playback_query_params(url: &str, session_token: &str, cache_bust: Option<&str>) -> String {
     let sanitized = strip_sensitive_playback_query_params(url);
     let mut rewritten = append_query_param(&sanitized, "session", session_token);
-    if let Some(tok) = auth_token {
-        rewritten = append_query_param(&rewritten, "token", tok);
-    }
     if let Some(ts) = cache_bust {
         rewritten = append_query_param(&rewritten, "ts", ts);
     }
@@ -9166,16 +9138,12 @@ mod tests {
         let rewritten = rewrite_playlist_with_token(
             "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\nsegment_00000.m4s\n",
             "session-token",
-            Some("bearer-token"),
             Some("123"),
         );
 
-        assert!(rewritten.contains(
-            "#EXT-X-MAP:URI=\"init.mp4?session=session-token&token=bearer-token&ts=123\""
-        ));
-        assert!(
-            rewritten.contains("segment_00000.m4s?session=session-token&token=bearer-token&ts=123")
-        );
+        assert!(rewritten.contains("#EXT-X-MAP:URI=\"init.mp4?session=session-token&ts=123\""));
+        assert!(rewritten.contains("segment_00000.m4s?session=session-token&ts=123"));
+        assert!(!rewritten.contains("token=bearer"), "{rewritten}");
     }
 
     #[test]
@@ -9319,13 +9287,7 @@ mod tests {
             uri: "sub_0.m3u8".to_string(),
         }];
 
-        let rewritten = inject_subtitle_media(
-            playlist,
-            &renditions,
-            "session-token",
-            Some("bearer-token"),
-            None,
-        );
+        let rewritten = inject_subtitle_media(playlist, &renditions, "session-token", None);
 
         assert!(rewritten.contains("#EXT-X-MEDIA:TYPE=SUBTITLES"));
         assert!(rewritten.contains("GROUP-ID=\"subs\""));
@@ -9334,7 +9296,7 @@ mod tests {
         assert!(rewritten.contains("DEFAULT=YES"));
         assert!(rewritten.contains("FORCED=YES"));
         assert!(rewritten.contains("CHARACTERISTICS=\"public.accessibility.describes-spoken-dialog,public.accessibility.describes-music-and-sound\""));
-        assert!(rewritten.contains("URI=\"sub_0.m3u8?session=session-token&token=bearer-token\""));
+        assert!(rewritten.contains("URI=\"sub_0.m3u8?session=session-token\""));
         assert!(
             rewritten.find("#EXT-X-MEDIA").unwrap() < rewritten.find("#EXT-X-STREAM-INF").unwrap(),
             "{rewritten}"

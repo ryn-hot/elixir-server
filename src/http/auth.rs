@@ -1,6 +1,6 @@
 use axum::{
     async_trait,
-    extract::FromRequestParts,
+    extract::{FromRequestParts, MatchedPath},
     http::{HeaderMap, request::Parts},
 };
 use chrono::{DateTime, Utc};
@@ -8,12 +8,11 @@ use uuid::Uuid;
 
 use crate::{
     auth::{
-        AuthService,
         home_profiles::{HomeRole, ProfileType},
         sessions::AuthSessionError,
     },
     authz::{AuthorizationRepository, Capability, CapabilitySet},
-    http::error::ApiError,
+    http::{error::ApiError, open_routes},
     state::AppState,
 };
 
@@ -112,7 +111,11 @@ impl FromRequestParts<AppState> for CurrentUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        parse_user(parts, &state.auth_service)
+        let principal = CurrentPrincipal::load_strict(parts, state).await?;
+        Ok(CurrentUser {
+            user_id: principal.user_id,
+            session_id: principal.account_session_id,
+        })
     }
 }
 
@@ -124,6 +127,18 @@ impl FromRequestParts<AppState> for CurrentPrincipal {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        CurrentPrincipal::load_strict(parts, state).await
+    }
+}
+
+impl CurrentPrincipal {
+    /// The principal the sign-in layer loaded for this request, or, where none was loaded, the
+    /// same strict check: the token, then its session, the membership and the profile in the
+    /// database. A token whose session was ended, or never existed, is refused with 401.
+    pub(crate) async fn load_strict(parts: &Parts, state: &AppState) -> Result<Self, ApiError> {
+        if let Some(principal) = parts.extensions.get::<CurrentPrincipal>() {
+            return Ok(principal.clone());
+        }
         let (token, transport) = extract_token_with_transport(parts)?;
         let claims = state
             .auth_service
@@ -178,22 +193,6 @@ const fn home_role_rank(role: HomeRole) -> u8 {
     }
 }
 
-fn parse_user(parts: &Parts, auth: &AuthService) -> Result<CurrentUser, ApiError> {
-    let token = extract_token(parts)?;
-    let (user_id, session_id) = auth
-        .verify_access_token(&token)
-        .map_err(|_| ApiError::unauthorized("invalid or expired token"))?;
-
-    Ok(CurrentUser {
-        user_id,
-        session_id,
-    })
-}
-
-fn extract_token(parts: &Parts) -> Result<String, ApiError> {
-    extract_token_with_transport(parts).map(|(token, _)| token)
-}
-
 fn extract_token_with_transport(parts: &Parts) -> Result<(String, AccountAuthTransport), ApiError> {
     if let Some(tok) = bearer_from_headers(&parts.headers) {
         return Ok((tok, AccountAuthTransport::Bearer));
@@ -203,11 +202,21 @@ fn extract_token_with_transport(parts: &Parts) -> Result<(String, AccountAuthTra
         return Ok((tok, AccountAuthTransport::Cookie));
     }
 
-    if let Some(tok) = token_from_query(parts.uri.query()) {
-        return Ok((tok, AccountAuthTransport::Query));
+    // A sign-in written in the address is taken on one route only; elsewhere it counts as none.
+    if address_token_allowed(parts) {
+        if let Some(tok) = token_from_query(parts.uri.query()) {
+            return Ok((tok, AccountAuthTransport::Query));
+        }
     }
 
     Err(ApiError::unauthorized("missing authorization token"))
+}
+
+fn address_token_allowed(parts: &Parts) -> bool {
+    parts
+        .extensions
+        .get::<MatchedPath>()
+        .is_some_and(|matched| open_routes::takes_address_token(&parts.method, matched.as_str()))
 }
 
 fn map_principal_error(error: AuthSessionError) -> ApiError {
@@ -256,45 +265,49 @@ fn token_from_cookies(headers: &HeaderMap) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AuthConfig;
-    use axum::http::Request;
+    use axum::{http::Request, response::IntoResponse};
 
     #[test]
-    fn parses_valid_bearer_token() {
-        let auth = AuthService::new(AuthConfig::default()).unwrap();
-        let user_id = Uuid::new_v4();
-        let session_id = Uuid::new_v4();
-        let (token, _) = auth.sign_access_token(user_id, session_id).unwrap();
-
+    fn takes_a_bearer_token_from_the_header() {
         let request = Request::builder()
-            .header("authorization", format!("Bearer {}", token))
+            .header("authorization", "Bearer header-token")
             .body(())
             .unwrap();
         let (parts, _) = request.into_parts();
 
-        let current_user = parse_user(&parts, &auth).expect("should parse bearer token");
-        assert_eq!(current_user.user_id, user_id);
-        assert_eq!(current_user.session_id, session_id);
+        let (token, transport) =
+            extract_token_with_transport(&parts).expect("should take the bearer token");
+        assert_eq!(token, "header-token");
+        assert_eq!(transport, AccountAuthTransport::Bearer);
     }
 
     #[test]
-    fn parses_valid_cookie_token() {
-        let auth = AuthService::new(AuthConfig::default()).unwrap();
-        let user_id = Uuid::new_v4();
-        let session_id = Uuid::new_v4();
-        let (token, _) = auth.sign_access_token(user_id, session_id).unwrap();
-
+    fn takes_a_token_from_the_add_on_page_cookie() {
         let request = Request::builder()
-            .header(
-                "cookie",
-                format!("foo=bar; elixir_ui_token={token}; theme=dark"),
-            )
+            .header("cookie", "foo=bar; elixir_ui_token=cookie-token; theme=dark")
             .body(())
             .unwrap();
         let (parts, _) = request.into_parts();
 
-        let current_user = parse_user(&parts, &auth).expect("should parse cookie token");
-        assert_eq!(current_user.user_id, user_id);
-        assert_eq!(current_user.session_id, session_id);
+        let (token, transport) =
+            extract_token_with_transport(&parts).expect("should take the cookie token");
+        assert_eq!(token, "cookie-token");
+        assert_eq!(transport, AccountAuthTransport::Cookie);
+    }
+
+    #[test]
+    fn a_token_in_the_address_counts_as_none_outside_the_add_on_page_start() {
+        let request = Request::builder()
+            .uri("/api/v1/library/items?token=address-token&access_token=address-token")
+            .body(())
+            .unwrap();
+        let (parts, _) = request.into_parts();
+
+        let refused = extract_token_with_transport(&parts)
+            .expect_err("an address token must not be taken here");
+        assert_eq!(
+            refused.into_response().status(),
+            axum::http::StatusCode::UNAUTHORIZED
+        );
     }
 }

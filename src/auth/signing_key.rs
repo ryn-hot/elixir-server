@@ -199,10 +199,11 @@ mod tests {
             second.auth.access_token_secret,
             first.auth.access_token_secret
         );
-        let signed = AuthService::new(first.auth.clone())?.issue_access_token(Uuid::new_v4())?;
+        let (signed, _) = AuthService::new(first.auth.clone())?
+            .sign_access_token(Uuid::new_v4(), Uuid::new_v4())?;
         assert!(
             AuthService::new(second.auth.clone())?
-                .verify_access_token(&signed.token)
+                .verify_access_token(&signed)
                 .is_ok(),
             "a sign-in made before a restart is still taken after it"
         );

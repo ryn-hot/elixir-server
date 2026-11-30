@@ -107,6 +107,70 @@ pub(crate) fn test_settings_with_db() -> Settings {
     }
 }
 
+/// A real sign-in for a user the test already made: an account session in the database, as
+/// signing in makes one. Every route but the open list asks for one.
+pub(crate) async fn test_session_token(state: &AppState, user_id: Uuid) -> Result<String> {
+    let tokens = state
+        .auth_service
+        .issue_login_tokens(
+            &state.db_pool,
+            user_id,
+            crate::auth::sessions::LoginContext::default(),
+        )
+        .await?;
+    Ok(tokens.access_token.expose_secret().to_owned())
+}
+
+/// A new user, made here, and a real sign-in for it.
+pub(crate) async fn test_new_user_token(state: &AppState) -> Result<String> {
+    let user_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
+        .bind(user_id.to_string())
+        .bind(format!("signed-in-{user_id}@example.test"))
+        .bind("hashed")
+        .execute(&state.db_pool)
+        .await?;
+    test_session_token(state, user_id).await
+}
+
+/// The router, with a real sign-in on every request that carries none of its own (no
+/// authorization header and no cookie). The user and its session are made at the first such
+/// request, in the test's own database.
+pub(crate) fn signed_in_router(state: AppState) -> Router {
+    with_test_sign_in(router(state.clone()), &state)
+}
+
+pub(crate) fn with_test_sign_in(app: Router, state: &AppState) -> Router {
+    let header = Arc::new(tokio::sync::OnceCell::<axum::http::HeaderValue>::new());
+    let state = state.clone();
+    app.layer(axum::middleware::from_fn(
+        move |mut request: Request<Body>, next: axum::middleware::Next| {
+            let header = header.clone();
+            let state = state.clone();
+            async move {
+                let headers = request.headers();
+                if !headers.contains_key(axum::http::header::AUTHORIZATION)
+                    && !headers.contains_key(axum::http::header::COOKIE)
+                {
+                    let value = header
+                        .get_or_try_init(|| async {
+                            let token = test_new_user_token(&state).await?;
+                            anyhow::Ok(axum::http::HeaderValue::from_str(&format!(
+                                "Bearer {token}"
+                            ))?)
+                        })
+                        .await
+                        .expect("the test sign-in is made");
+                    request
+                        .headers_mut()
+                        .insert(axum::http::header::AUTHORIZATION, value.clone());
+                }
+                next.run(request).await
+            }
+        },
+    ))
+}
+
 async fn seed_test_media_probe(
     pool: &sqlx::AnyPool,
     media_file_id: &str,
@@ -304,7 +368,7 @@ async fn setup_playback_route_fixture_with_user(
         .bind("hashed")
         .execute(&state.db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     let item_id: String =
         sqlx::query_scalar("SELECT id FROM movies WHERE title = $1 AND year = 2026 LIMIT 1")
@@ -427,7 +491,7 @@ async fn setup_extension_instance(
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -533,7 +597,7 @@ async fn setup_generic_control_surface_extension_with_id(
         artwork,
         secrets,
     );
-    let app = router(state.clone());
+    let app = signed_in_router(state.clone());
     let store = ExtensionStore::new(&state.db_pool);
 
     let manifest = json!({
@@ -699,7 +763,7 @@ async fn setup_debrid_control_surface_extension() -> Result<(Router, AppState, U
         .into_iter()
         .next()
         .context("debrid default instance should exist")?;
-    let app = router(state.clone());
+    let app = signed_in_router(state.clone());
     Ok((app, state, instance.instance_id))
 }
 
@@ -3389,7 +3453,7 @@ async fn setup_download_broker_test_app() -> Result<(Router, sqlx::AnyPool, Stri
         artwork,
         secrets,
     );
-    let token = state.auth_service.issue_access_token(Uuid::new_v4())?.token;
+    let token = test_new_user_token(&state).await?;
     let app = router(state);
     Ok((app, db_pool, token))
 }
@@ -3471,7 +3535,7 @@ async fn marketplace_search_routes_require_current_owner_auth_and_never_bootstra
                 .body(Body::from(body))?,
         )
         .await?;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let response = app
         .clone()
         .oneshot(
@@ -3521,7 +3585,7 @@ async fn marketplace_search_routes_require_current_owner_auth_and_never_bootstra
                 .body(Body::from(reference))?,
         )
         .await?;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let response = app
         .oneshot(
             Request::get(format!("/api/v1/marketplace/search/{}", Uuid::new_v4()))
@@ -3819,7 +3883,7 @@ async fn find_media_scope_test_app(
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     Ok((state, app, token, source_provider_id))
 }
@@ -3834,7 +3898,7 @@ async fn health_and_settings_endpoints_work() -> Result<()> {
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
 
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -3860,36 +3924,10 @@ async fn health_and_settings_endpoints_work() -> Result<()> {
             .and_then(Value::as_str),
         Some("ok")
     );
-    assert_eq!(
-        json.get("runtime")
-            .and_then(|runtime| runtime.get("status"))
-            .and_then(Value::as_str),
-        Some("healthy")
-    );
-    let anime_inference = json
-        .get("anime_inference")
-        .and_then(Value::as_object)
-        .expect("health exposes informational anime inference state");
-    assert_eq!(
-        anime_inference.get("state").and_then(Value::as_str),
-        Some("inactive")
-    );
-    assert_eq!(
-        anime_inference
-            .get("deterministicFallbackAvailable")
-            .and_then(Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        anime_inference.get("workerState").and_then(Value::as_str),
-        Some("inactive")
-    );
-    assert!(anime_inference.get("backend").is_some_and(Value::is_null));
-    assert!(
-        anime_inference
-            .get("profileFingerprint")
-            .is_some_and(Value::is_null)
-    );
+    // The open answer says five things only (S7): no runtime, VPN, address or anime model.
+    for gone in ["runtime", "docker_runtime", "wan", "vpn", "anime_inference"] {
+        assert!(json.get(gone).is_none(), "health still says {gone}: {json}");
+    }
 
     let settings_response = app
         .clone()
@@ -4033,7 +4071,7 @@ async fn s10_disabled_live_settings_are_explicit_and_live_routes_are_absent() ->
         secrets,
     );
     state.live.initialize().await?;
-    let app = router(state);
+    let app = signed_in_router(state);
     let settings_response = app
         .clone()
         .oneshot(Request::get("/api/v1/settings").body(Body::empty())?)
@@ -4103,62 +4141,16 @@ async fn health_endpoint_reports_degraded_docker_runtime_state() -> Result<()> {
     assert_eq!(health_response.status(), StatusCode::OK);
     let body = body::to_bytes(health_response.into_body(), 1_048_576).await?;
     let json: Value = serde_json::from_slice(&body)?;
-    let runtime = json
-        .get("runtime")
-        .unwrap_or_else(|| panic!("missing runtime health: {json}"));
-    assert_eq!(
-        runtime.get("status").and_then(Value::as_str),
-        Some("degraded")
-    );
-    assert_eq!(
-        runtime.get("code").and_then(Value::as_str),
-        Some("docker_runtime_unavailable")
-    );
+    // The open answer no longer tells anyone the container runtime's state (S7); a signed-in
+    // owner reads it in the add-ons' status summary.
+    assert_eq!(json.get("status").and_then(Value::as_str), Some("ok"));
+    for gone in ["runtime", "docker_runtime"] {
+        assert!(json.get(gone).is_none(), "health still says {gone}: {json}");
+    }
     assert!(
-        runtime
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .contains("Docker daemon is unavailable")
+        !json.to_string().contains("Docker daemon is unavailable"),
+        "health still carries the runtime's reason: {json}"
     );
-    assert_eq!(
-        runtime.get("state").and_then(Value::as_str),
-        Some("degraded")
-    );
-
-    let docker_runtime = json
-        .get("docker_runtime")
-        .unwrap_or_else(|| panic!("missing docker_runtime health alias: {json}"));
-    assert_eq!(
-        docker_runtime.get("state").and_then(Value::as_str),
-        Some("degraded")
-    );
-    assert_eq!(
-        docker_runtime.get("code").and_then(Value::as_str),
-        Some("docker_runtime_unavailable")
-    );
-    assert_eq!(
-        docker_runtime
-            .get("last_failure")
-            .and_then(|value| value.get("code"))
-            .and_then(Value::as_str),
-        Some("docker_runtime_unavailable")
-    );
-    assert_eq!(
-        docker_runtime
-            .get("auto_reset_budget")
-            .and_then(|value| value.get("attempts_allowed"))
-            .and_then(Value::as_u64),
-        Some(1)
-    );
-    let affected = docker_runtime
-        .get("affected_subsystems")
-        .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("missing affected_subsystems: {docker_runtime}"));
-    assert!(affected.iter().any(|subsystem| {
-        subsystem.get("id").and_then(Value::as_str) == Some("arr_stack")
-            && subsystem.get("status").and_then(Value::as_str) == Some("blocked")
-    }));
 
     Ok(())
 }
@@ -4183,7 +4175,7 @@ async fn control_plane_health_and_status_build_without_docker_probe() -> Result<
         artwork,
         secrets,
     );
-    let app = router(state);
+    let app = signed_in_router(state);
 
     let health_response = app
         .clone()
@@ -4193,11 +4185,8 @@ async fn control_plane_health_and_status_build_without_docker_probe() -> Result<
     let body = body::to_bytes(health_response.into_body(), 1_048_576).await?;
     let health: Value = serde_json::from_slice(&body)?;
     assert_eq!(
-        health
-            .get("docker_runtime")
-            .and_then(|runtime| runtime.get("state"))
-            .and_then(Value::as_str),
-        Some("healthy"),
+        health.get("status").and_then(Value::as_str),
+        Some("ok"),
         "control-plane health should be available before any Docker probe mutates runtime state: {health}"
     );
 
@@ -4233,7 +4222,7 @@ async fn extension_status_summary_reports_docker_runtime_state() -> Result<()> {
         "docker_runtime_unavailable",
         "Docker daemon is unavailable during status-summary probe.",
     );
-    let app = router(state);
+    let app = signed_in_router(state);
 
     let response = app
         .oneshot(Request::get("/api/v1/extensions/status-summary").body(Body::empty())?)
@@ -4311,7 +4300,7 @@ async fn extension_control_surface_explains_degraded_runtime_blocker() -> Result
         artwork,
         secrets,
     );
-    let app = router(state.clone());
+    let app = signed_in_router(state.clone());
     let store = ExtensionStore::new(&db_pool);
     store
         .upsert_extension(&NewExtension {
@@ -4400,7 +4389,7 @@ async fn network_protection_status_reports_default_external_only() -> Result<()>
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -4438,7 +4427,7 @@ async fn network_protection_first_run_existing_stack_sets_external_routes() -> R
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -4504,7 +4493,7 @@ async fn network_protection_status_blocks_missing_legacy_wireguard_secret() -> R
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -5995,7 +5984,7 @@ async fn downloader_profile_reports_default_profile_and_telemetry() -> Result<()
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -6133,7 +6122,7 @@ async fn downloader_profile_update_persists_override_and_marks_pending_updates()
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -6234,7 +6223,7 @@ async fn extension_control_surface_updates_builtin_downloader_profile() -> Resul
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -6366,7 +6355,7 @@ async fn extension_status_summary_surfaces_setup_and_connection_issues() -> Resu
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -6687,7 +6676,7 @@ async fn extension_status_summary_auto_provisions_missing_zero_config_instance()
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -6791,7 +6780,7 @@ async fn candidate_provider_status_summary_distinguishes_runtime_readiness() -> 
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -6884,7 +6873,7 @@ async fn live_provider_status_summary_reports_startup_as_progress_until_driver_r
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -7194,7 +7183,7 @@ async fn extension_status_summary_includes_optional_addons_for_blueprints() -> R
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -7363,7 +7352,7 @@ async fn status_test_app() -> Result<(Router, sqlx::AnyPool, SecretsManager)> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -7852,7 +7841,7 @@ async fn extension_status_summary_marks_public_indexer_connector_attention_when_
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -8240,7 +8229,7 @@ async fn auth_session_refresh_reuse_logout_and_bootstrap_flow() -> Result<()> {
                 .body(Body::empty())?,
         )
         .await?;
-    assert_eq!(query_bootstrap.status(), StatusCode::FORBIDDEN);
+    assert_eq!(query_bootstrap.status(), StatusCode::UNAUTHORIZED);
     let cookie_bootstrap = app
         .clone()
         .oneshot(
@@ -8333,7 +8322,7 @@ async fn auth_session_refresh_reuse_logout_and_bootstrap_flow() -> Result<()> {
                 .body(Body::from("{}"))?,
         )
         .await?;
-    assert_eq!(query_logout.status(), StatusCode::FORBIDDEN);
+    assert_eq!(query_logout.status(), StatusCode::UNAUTHORIZED);
     let still_active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM account_sessions WHERE id = $1 AND revoked_at IS NULL",
     )
@@ -8490,7 +8479,7 @@ async fn a14_profile_list_select_pin_and_revocation_preserve_legacy_routes() -> 
             Request::get(format!("/api/v1/profiles?access_token={access}")).body(Body::empty())?,
         )
         .await?;
-    assert_eq!(query_profiles.status(), StatusCode::FORBIDDEN);
+    assert_eq!(query_profiles.status(), StatusCode::UNAUTHORIZED);
 
     let wrong_pin = app
         .clone()
@@ -9473,7 +9462,7 @@ async fn settings_and_registry_require_auth_and_show_wan() -> Result<()> {
         .execute(&db_pool)
         .await?;
 
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     // Unauth access should fail
     let unauth_resp = app
@@ -9546,20 +9535,38 @@ async fn settings_and_registry_require_auth_and_show_wan() -> Result<()> {
     assert!(!servers.is_empty());
     assert!(servers[0].get("wan_direct_endpoint").is_some());
 
-    // Registry health should be open (no auth)
-    let health_resp = app
+    // Registry health asks for a sign-in like every route not on the open list
+    let unauth_health_resp = app
         .clone()
         .oneshot(Request::get("/api/v1/servers/register/health").body(Body::empty())?)
+        .await?;
+    assert_eq!(unauth_health_resp.status(), StatusCode::UNAUTHORIZED);
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/servers/register/health")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())?,
+        )
         .await?;
     assert_eq!(health_resp.status(), StatusCode::OK);
     let health_body = body::to_bytes(health_resp.into_body(), 1_048_576).await?;
     let health_json: Value = serde_json::from_slice(&health_body)?;
     assert_eq!(health_json, Value::String("ok".to_string()));
 
-    // Schema should be accessible without auth
-    let schema_resp = app
+    // So does the schema
+    let unauth_schema_resp = app
         .clone()
         .oneshot(Request::get("/api/v1/servers/register/schema").body(Body::empty())?)
+        .await?;
+    assert_eq!(unauth_schema_resp.status(), StatusCode::UNAUTHORIZED);
+    let schema_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/servers/register/schema")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())?,
+        )
         .await?;
     assert_eq!(schema_resp.status(), StatusCode::OK);
 
@@ -9726,7 +9733,7 @@ async fn discovery_manager_preferences_round_trip() -> Result<()> {
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     store
         .upsert_extension(&NewExtension {
@@ -10062,7 +10069,7 @@ async fn discovery_find_media_filters_providers_by_scope() -> Result<()> {
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     store
         .upsert_extension(&NewExtension {
@@ -10491,7 +10498,7 @@ async fn find_media_scope_preview_tvdb_is_read_only_and_deterministic() -> Resul
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     let media_item_id = Uuid::new_v4();
     let rich_metadata = json!({
@@ -10636,7 +10643,7 @@ async fn find_media_scope_preview_reports_missing_metadata_credentials() -> Resu
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     let response = app
         .oneshot(
@@ -11034,7 +11041,7 @@ async fn find_media_preferences_clear_stale_manager_provider_ids() -> Result<()>
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     store
         .upsert_extension(&NewExtension {
@@ -11184,7 +11191,7 @@ async fn find_media_acquisition_lists_active_intents() -> Result<()> {
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     store
         .upsert_extension(&NewExtension {
@@ -11360,7 +11367,7 @@ async fn find_media_search_without_providers_returns_ok() -> Result<()> {
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     let response = app
         .oneshot(
@@ -11426,7 +11433,7 @@ async fn find_media_add_returns_missing_manager_conflict() -> Result<()> {
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     let response = app
         .oneshot(
@@ -11488,7 +11495,7 @@ async fn find_media_add_returns_manager_selection_required_conflict() -> Result<
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     let manager_manifest = |id: &str| {
         json!({
@@ -11663,7 +11670,7 @@ async fn find_media_add_returns_missing_required_secrets_conflict() -> Result<()
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     store
         .upsert_extension(&NewExtension {
@@ -11791,7 +11798,7 @@ async fn find_media_add_clears_show_and_episode_tombstones_for_readded_show() ->
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     let (sonarr_host, sonarr_addr, shutdown_tx) = start_mock_sonarr_server().await?;
     let stack = stack_stand_in(
@@ -11966,7 +11973,7 @@ async fn find_media_targets_manager_resolution_precedence() -> Result<()> {
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     let manager_manifest = |id: &str| {
         json!({
@@ -12220,7 +12227,7 @@ async fn playback_profile_requires_auth() -> Result<()> {
         .execute(&db_pool)
         .await?;
 
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     // Unauth should fail
     let unauth = app
@@ -12528,7 +12535,7 @@ async fn ingest_scan_endpoint_ingests_candidates() -> Result<()> {
         artwork,
         secrets,
     );
-    let app = router(state.clone());
+    let app = signed_in_router(state.clone());
 
     // Seed media via run_full_scan directly.
     let candidate = MediaFileCandidate {
@@ -12596,7 +12603,7 @@ async fn library_items_include_managed_card_lifecycle() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -12794,8 +12801,8 @@ async fn library_items_project_continue_watching_from_user_media_state() -> Resu
             .execute(&db_pool)
             .await?;
     }
-    let user_one_token = state.auth_service.issue_access_token(user_one_id)?.token;
-    let user_two_token = state.auth_service.issue_access_token(user_two_id)?.token;
+    let user_one_token = test_session_token(&state, user_one_id).await?;
+    let user_two_token = test_session_token(&state, user_two_id).await?;
 
     let movie_id = Uuid::new_v4();
     let watched_movie_id = Uuid::new_v4();
@@ -13002,24 +13009,8 @@ async fn library_items_project_continue_watching_from_user_media_state() -> Resu
     let anonymous_response = app
         .oneshot(Request::get("/api/v1/library/items").body(Body::empty())?)
         .await?;
-    let anonymous_status = anonymous_response.status();
-    let anonymous_payload: Value =
-        serde_json::from_slice(&body::to_bytes(anonymous_response.into_body(), usize::MAX).await?)?;
-    assert_eq!(
-        anonymous_status,
-        StatusCode::OK,
-        "body: {}",
-        anonymous_payload
-    );
-    assert!(
-        anonymous_payload
-            .as_array()
-            .expect("anonymous library items")
-            .iter()
-            .all(|item| item.get("playback_state").is_none()
-                && item.get("progress").and_then(Value::as_f64) == Some(0.0)),
-        "anonymous library items must not include per-user continue state: {anonymous_payload}"
-    );
+    // Reading the library without a sign-in was open; now it is refused.
+    assert_eq!(anonymous_response.status(), StatusCode::UNAUTHORIZED);
 
     Ok(())
 }
@@ -13054,7 +13045,7 @@ async fn review_queue_apply_updates_movie_and_override() -> Result<()> {
         .bind("hashed")
         .execute(&db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     let dir = tempdir()?;
     let media_path = dir.path().join("Review.Movie.2024.mkv");
@@ -14655,7 +14646,7 @@ async fn play_endpoint_returns_stream_url() -> Result<()> {
     )
     .await?;
 
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     let play_body = serde_json::json!({
         "media_item_id": item_id,
@@ -14923,11 +14914,7 @@ async fn progress_writes_are_bounded_under_concurrent_playback() -> Result<()> {
         .bind("hashed")
         .execute(&fixture.state.db_pool)
         .await?;
-    let second_user_token = fixture
-        .state
-        .auth_service
-        .issue_access_token(second_user_id)?
-        .token;
+    let second_user_token = test_session_token(&fixture.state, second_user_id).await?;
 
     let play_body = json!({
         "media_item_id": fixture.item_id,
@@ -15464,7 +15451,7 @@ async fn play_endpoint_scopes_series_episode_preferred_id() -> Result<()> {
         .bind("hashed")
         .execute(&state.db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
     sqlx::query(
         "INSERT INTO user_playback_preferences
             (user_id, skip_intro_behavior, skip_recap_behavior, skip_preview_behavior,
@@ -16154,7 +16141,7 @@ async fn direct_stream_supports_range() -> Result<()> {
         .execute(&state.db_pool)
         .await?;
 
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     let media_item_id: String = sqlx::query_scalar("SELECT id FROM movies LIMIT 1")
         .fetch_one(&state.db_pool)
@@ -16575,11 +16562,7 @@ async fn phase22_direct_routes_reject_cross_user_revoked_expired_and_share_polic
         .bind("hashed")
         .execute(&fixture.state.db_pool)
         .await?;
-    let other_token = fixture
-        .state
-        .auth_service
-        .issue_access_token(other_user_id)?
-        .token;
+    let other_token = test_session_token(&fixture.state, other_user_id).await?;
 
     let cross_user_range_resp = fixture
         .app
@@ -18583,7 +18566,7 @@ async fn hls_segment_serving_requires_registered_artifact_and_containment() -> R
         .bind("hashed")
         .execute(&state.db_pool)
         .await?;
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
 
     let media_item_id = Uuid::new_v4();
     let media_file_id = Uuid::new_v4();
@@ -18685,7 +18668,7 @@ async fn hls_segment_serving_requires_registered_artifact_and_containment() -> R
         .bind("hashed")
         .execute(&state.db_pool)
         .await?;
-    let other_token = state.auth_service.issue_access_token(other_user_id)?.token;
+    let other_token = test_session_token(&state, other_user_id).await?;
     let wrong_owner_resp = app
         .clone()
         .oneshot(
@@ -18730,7 +18713,8 @@ async fn hls_segment_serving_requires_registered_artifact_and_containment() -> R
     );
     let master_playlist = String::from_utf8_lossy(&master_bytes);
     assert!(master_playlist.contains("stream_0.m3u8?keep=master&session="));
-    assert!(master_playlist.contains("&token=scoped-auth"));
+    // A sign-in in the address is not taken, so none is copied into the parts.
+    assert!(!master_playlist.contains("token=scoped-auth"), "{master_playlist}");
     assert!(master_playlist.contains("&ts=cache1"));
     assert!(master_playlist.contains("sub_0.m3u8?"));
     assert!(master_playlist.contains("session=session-token-for-artifacts"));
@@ -18823,7 +18807,8 @@ async fn hls_segment_serving_requires_registered_artifact_and_containment() -> R
     let playlist = String::from_utf8_lossy(&playlist_bytes);
     assert!(playlist.contains("#EXT-X-MAP:URI=\"init_0.mp4?keep=init&session="));
     assert!(playlist.contains("seg_0_00000.ts?keep=seg&session="));
-    assert!(playlist.contains("&token=scoped-auth"));
+    // A sign-in in the address is not taken, so none is copied into the parts.
+    assert!(!playlist.contains("token=scoped-auth"), "{playlist}");
     assert!(playlist.contains("&ts=cache1"));
     assert!(!playlist.contains("access_token=evil-init"));
     assert!(!playlist.contains("sid=evil-sid"));
@@ -18857,7 +18842,8 @@ async fn hls_segment_serving_requires_registered_artifact_and_containment() -> R
         body::to_bytes(subtitle_playlist_resp.into_body(), 1_048_576).await?;
     let subtitle_playlist = String::from_utf8_lossy(&subtitle_playlist_bytes);
     assert!(subtitle_playlist.contains("sub_0_00000.vtt?keep=sub&session="));
-    assert!(subtitle_playlist.contains("&token=scoped-auth"));
+    // A sign-in in the address is not taken, so none is copied into the parts.
+    assert!(!subtitle_playlist.contains("token=scoped-auth"), "{subtitle_playlist}");
     assert!(subtitle_playlist.contains("&ts=cache1"));
     assert!(!subtitle_playlist.contains("evil-sub"));
 
@@ -19195,7 +19181,7 @@ async fn direct_play_range_integration_when_media_present() -> Result<()> {
     };
     run_full_scan(&state.db_pool, vec![candidate], false).await?;
 
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
     let media_item_id: String = sqlx::query_scalar("SELECT id FROM movies LIMIT 1")
         .fetch_one(&state.db_pool)
         .await?;
@@ -19393,7 +19379,7 @@ async fn hls_integration_transcodes_when_media_present() -> Result<()> {
     };
     run_full_scan(&state.db_pool, vec![candidate], false).await?;
 
-    let token = state.auth_service.issue_access_token(user_id)?.token;
+    let token = test_session_token(&state, user_id).await?;
     let media_item_id: String = sqlx::query_scalar("SELECT id FROM movies LIMIT 1")
         .fetch_one(&state.db_pool)
         .await?;
@@ -19608,7 +19594,7 @@ async fn extensions_install_signed_package() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -19742,7 +19728,7 @@ async fn extensions_rejects_downgrade_install() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -19863,7 +19849,7 @@ async fn extensions_allows_reinstall_same_version_hash() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -19988,7 +19974,7 @@ async fn extensions_rejects_same_version_different_hash() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -20065,7 +20051,7 @@ async fn extensions_catalog_refresh_uses_cache() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -20171,7 +20157,7 @@ async fn extensions_catalog_refresh_preserves_last_success_on_failure() -> Resul
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -20284,7 +20270,7 @@ async fn extensions_rejects_bad_signature() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -20351,7 +20337,7 @@ runtime:
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -20609,6 +20595,8 @@ pub(crate) async fn live_arr_stack_one_click(live: LiveArrStack) -> Result<()> {
         node_calls,
         bearer,
     } = live;
+    // Requests below that carry no sign-in of their own get the test's.
+    let app = with_test_sign_in(app, &state);
     let db_pool = state.db_pool.clone();
     let send = |request: Request<Body>| {
         let app = app.clone();
@@ -21431,7 +21419,7 @@ runtime:
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -21504,7 +21492,7 @@ networking:
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -21592,7 +21580,7 @@ actions:
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -21663,7 +21651,7 @@ runtime:
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -21770,7 +21758,7 @@ async fn torrentio_candidate_provider_marketplace_lifecycle_matrix() -> Result<(
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -22250,7 +22238,7 @@ runtime:
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -22287,7 +22275,7 @@ async fn extensions_secrets_crud_and_rotate() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -22431,7 +22419,7 @@ runtime:
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
     let secrets_for_store = secrets.clone();
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -22492,7 +22480,7 @@ async fn extensions_enable_requires_global_secret() -> Result<()> {
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
     let secrets_for_store = secrets.clone();
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -22638,7 +22626,7 @@ async fn extension_control_surface_auto_provisions_zero_config_module_instance()
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -22725,7 +22713,7 @@ async fn extensions_apply_blueprint_is_idempotent_for_pending_plan() -> Result<(
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -22882,7 +22870,7 @@ async fn extension_control_surface_returns_sonarr_metrics_and_action() -> Result
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -23062,7 +23050,7 @@ async fn extension_control_action_test_connection_returns_success() -> Result<()
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -23195,7 +23183,7 @@ async fn extension_control_surface_includes_sonarr_defaults_and_managed_items() 
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -23384,7 +23372,7 @@ async fn extension_control_surface_reports_sonarr_managed_downloader_drift() -> 
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -23524,7 +23512,7 @@ async fn extension_control_surface_accepts_managed_downloader_alias_hosts() -> R
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -23746,7 +23734,7 @@ async fn extension_control_action_remove_item_deactivates_intent() -> Result<()>
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -23861,7 +23849,7 @@ async fn library_delete_item_can_stop_tracking_and_create_tombstone() -> Result<
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -24118,7 +24106,7 @@ async fn library_delete_acquisition_owned_item_stops_subscription() -> Result<()
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -24249,7 +24237,7 @@ async fn library_release_owner_only_keeps_local_library_rows() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -24428,7 +24416,7 @@ async fn library_owner_release_reconcile_repairs_missing_and_stale_owners() -> R
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -24604,7 +24592,7 @@ async fn library_delete_episode_can_block_locally_and_keep_series_scaffold() -> 
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -24851,7 +24839,7 @@ async fn mmr2_library_episode_api_exposes_compact_acquisition_recovery_states() 
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -25123,8 +25111,8 @@ async fn library_episode_api_projects_authenticated_playback_state_per_user() ->
             .execute(&db_pool)
             .await?;
     }
-    let user_one_token = state.auth_service.issue_access_token(user_one_id)?.token;
-    let user_two_token = state.auth_service.issue_access_token(user_two_id)?.token;
+    let user_one_token = test_session_token(&state, user_one_id).await?;
+    let user_two_token = test_session_token(&state, user_two_id).await?;
 
     let series_id = Uuid::new_v4();
     let season_id = Uuid::new_v4();
@@ -25293,23 +25281,8 @@ async fn library_episode_api_projects_authenticated_playback_state_per_user() ->
                 .body(Body::empty())?,
         )
         .await?;
-    let anonymous_status = anonymous_response.status();
-    let anonymous_payload: Value =
-        serde_json::from_slice(&body::to_bytes(anonymous_response.into_body(), usize::MAX).await?)?;
-    assert_eq!(
-        anonymous_status,
-        StatusCode::OK,
-        "body: {}",
-        anonymous_payload
-    );
-    assert!(
-        anonymous_payload
-            .as_array()
-            .expect("anonymous episode list")
-            .iter()
-            .all(|episode| episode.get("playback_state").is_none()),
-        "anonymous episode responses must not include per-user playback_state: {anonymous_payload}"
-    );
+    // Reading the library without a sign-in was open; now it is refused.
+    assert_eq!(anonymous_response.status(), StatusCode::UNAUTHORIZED);
 
     Ok(())
 }
@@ -25326,7 +25299,7 @@ async fn mmr2_library_episode_api_exposes_post_processing_and_failed_recovery_st
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -25447,7 +25420,7 @@ async fn library_restore_blocked_episodes_clears_episode_tombstones() -> Result<
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -25577,7 +25550,7 @@ async fn library_restore_episode_clears_matching_tombstone() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -25691,7 +25664,7 @@ async fn extension_control_settings_update_persists_sonarr_defaults() -> Result<
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -25816,7 +25789,7 @@ async fn extension_control_surface_uses_cached_sonarr_download_client_inventory_
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -25949,7 +25922,7 @@ async fn extension_control_settings_update_applies_sonarr_download_client_prefer
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -26075,7 +26048,7 @@ async fn extension_status_summary_marks_nzbget_provider_setup_required() -> Resu
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -26143,7 +26116,7 @@ async fn extension_status_summary_restores_persisted_nzbget_provider_inventory()
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -26262,7 +26235,7 @@ async fn extension_control_surface_drops_stale_nzbget_provider_inventory_without
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -26357,7 +26330,7 @@ async fn extension_control_surface_ignores_stale_live_nzbget_inventory_absent_fr
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -26454,7 +26427,7 @@ async fn extension_control_surface_ignores_sample_live_nzbget_inventory_without_
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -26543,7 +26516,7 @@ async fn extension_control_surface_includes_nzbget_servers_section() -> Result<(
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -26670,7 +26643,7 @@ async fn extension_control_surface_reports_nzbget_managed_invariant_drift() -> R
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -26765,7 +26738,7 @@ async fn extension_control_action_remove_nzbget_server_survives_reload_gap() -> 
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -26931,7 +26904,7 @@ async fn extension_control_action_add_nzbget_server_saves_config_and_secrets() -
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -27091,7 +27064,7 @@ async fn extension_control_action_add_nzbget_server_survives_validation_reload_g
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -27205,7 +27178,7 @@ async fn extension_control_action_add_nzbget_server_reports_tls_validation_failu
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -27272,7 +27245,7 @@ async fn extension_control_surface_includes_prowlarr_managed_and_manual_indexers
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -27620,7 +27593,7 @@ async fn extensions_desired_blueprints_list_and_clear() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -27752,7 +27725,7 @@ async fn extensions_uninstall_blueprint_cascades_dependencies() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -27951,7 +27924,7 @@ async fn extensions_uninstall_source_preserves_acquisition_history() -> Result<(
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -28082,7 +28055,7 @@ async fn extensions_clear_runs_deletes_pending_entries() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -28157,7 +28130,7 @@ async fn extensions_reconcile_now_and_latest() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,
@@ -28221,7 +28194,7 @@ async fn extensions_rollback_plan_previews_availability() -> Result<()> {
     let linkers = LinkerService::new(settings.classifier.clone())?;
     let artwork = test_artwork_service(&settings)?;
     let secrets = SecretsManager::from_settings(&settings)?;
-    let app = router(AppState::new(
+    let app = signed_in_router(AppState::new(
         settings,
         database,
         auth_service,

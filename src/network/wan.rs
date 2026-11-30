@@ -1,8 +1,12 @@
-use anyhow::Context;
 use reqwest::Client;
 use uuid::Uuid;
 
-use crate::{metrics::WAN_EVENTS, network::registry::ensure_server_instance, state::AppState};
+use crate::{
+    http::handlers::control::{RegisterServerRequest, register_server},
+    metrics::WAN_EVENTS,
+    network::registry::ensure_server_instance,
+    state::AppState,
+};
 
 pub fn start_wan_tasks(state: AppState) {
     if !state.settings.network.wan_enabled {
@@ -93,40 +97,22 @@ async fn attempt_wan_registration(state: &AppState) -> anyhow::Result<()> {
     let user_id = Uuid::parse_str(&user_id_raw)?;
 
     let server_id = ensure_server_instance(&state.db_pool, &state.settings, user_id).await?;
-    let token = state
-        .auth_service
-        .issue_access_token(user_id)
-        .context("issuing internal access token")?;
 
-    let payload = serde_json::json!({
-        "server_id": server_id.to_string(),
-        "device_name": state.settings.network.mdns_name,
-        "lan_addresses": lan_addresses,
-        "wan_direct_endpoint": wan_endpoint,
-        "overlay_endpoint": null
-    });
-
-    let url = format!(
-        "http://127.0.0.1:{}/api/v1/servers/register",
-        state.settings.server.port
-    );
-    let client = Client::new();
-    let resp = client
-        .post(&url)
-        .bearer_auth(&token.token)
-        .json(&payload)
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("register failed: {} body={}", status, body);
-    }
+    // The same code the registration route runs, called directly: no request to this server.
+    let request = RegisterServerRequest {
+        server_id: Some(server_id.to_string()),
+        device_name: state.settings.network.mdns_name.clone(),
+        lan_addresses: lan_addresses.clone(),
+        wan_direct_endpoint: wan_endpoint.clone(),
+        overlay_endpoint: None,
+    };
+    register_server(&state.db_pool, user_id, request)
+        .await
+        .map_err(|error| anyhow::anyhow!("register failed: {error:?}"))?;
 
     tracing::info!(
-        lan = ?payload["lan_addresses"],
-        wan = ?payload["wan_direct_endpoint"],
+        lan = ?lan_addresses,
+        wan = ?wan_endpoint,
         server_id = %server_id,
         "WAN auto-registration complete"
     );

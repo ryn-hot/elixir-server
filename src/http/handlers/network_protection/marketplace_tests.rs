@@ -90,7 +90,8 @@ async fn marketplace_import_requires_current_owner_and_cookie_csrf_before_any_se
                 .body(Body::from(payload("marketplace_network").to_string()))?,
         )
         .await?;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    // A sign-in written in the address counts as none.
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     unchanged(&state).await?;
     let response = app
         .clone()

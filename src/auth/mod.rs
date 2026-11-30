@@ -6,7 +6,7 @@ pub mod revocation;
 pub mod sessions;
 pub mod signing_key;
 
-use std::{fmt, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -59,24 +59,6 @@ pub struct AuthService {
     config: AuthConfig,
 }
 
-#[derive(Clone)]
-pub struct AccessToken {
-    pub token: String,
-    pub expires_at: DateTime<Utc>,
-    pub session_id: Uuid,
-}
-
-impl fmt::Debug for AccessToken {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("AccessToken")
-            .field("token", &"[REDACTED]")
-            .field("expires_at", &self.expires_at)
-            .field("session_id", &self.session_id)
-            .finish()
-    }
-}
-
 impl AuthService {
     pub fn new(config: AuthConfig) -> Result<Self> {
         if config.access_token_secret.is_empty() {
@@ -121,16 +103,6 @@ impl AuthService {
 
     pub(crate) fn publish_authorization_revocation(&self, event_id: Uuid) {
         self.revocation_notifier.publish(event_id);
-    }
-
-    pub fn issue_access_token(&self, user_id: Uuid) -> Result<AccessToken> {
-        let session_id = Uuid::new_v4();
-        let (token, expires_at) = self.sign_access_token(user_id, session_id)?;
-        Ok(AccessToken {
-            token,
-            expires_at,
-            session_id,
-        })
     }
 
     pub fn verify_access_token(&self, token: &str) -> Result<(Uuid, Uuid)> {
@@ -284,12 +256,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn access_tokens_redact_debug_and_preserve_legacy_and_session_claims() -> Result<()> {
+    fn access_tokens_preserve_legacy_and_session_claims() -> Result<()> {
         let auth = AuthService::new(AuthConfig::default())?;
         let user_id = Uuid::new_v4();
-        let legacy = auth.issue_access_token(user_id)?;
-        assert!(!format!("{legacy:?}").contains(&legacy.token));
-        let legacy_claims = auth.verify_access_claims(&legacy.token)?;
+        let (legacy, _) = auth.sign_access_token(user_id, Uuid::new_v4())?;
+        let legacy_claims = auth.verify_access_claims(&legacy)?;
         assert_eq!(legacy_claims.user_id, user_id);
         assert!(legacy_claims.home_id_hint.is_none());
         assert!(legacy_claims.profile_id_hint.is_none());

@@ -1,6 +1,6 @@
 use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{AnyPool, Row};
 use uuid::Uuid;
 
 use crate::{
@@ -37,6 +37,17 @@ pub async fn register(
     user: CurrentUser,
     Json(body): Json<RegisterServerRequest>,
 ) -> ApiResult<Json<&'static str>> {
+    register_server(&state.db_pool, user.user_id, body).await?;
+    Ok(Json("ok"))
+}
+
+/// Records a server's addresses for an account. The route above and the server's own
+/// registration of itself (`network::wan`) both call this; the server makes no request to itself.
+pub async fn register_server(
+    pool: &AnyPool,
+    user_id: Uuid,
+    body: RegisterServerRequest,
+) -> ApiResult<()> {
     let start = std::time::Instant::now();
     if body.device_name.trim().is_empty() {
         return Err(ApiError::bad_request("device_name is required"));
@@ -56,20 +67,20 @@ pub async fn register(
 
     sqlx::query::<sqlx::Any>("INSERT INTO server_registry (id, user_id, server_id, device_name, lan_addresses, wan_direct_endpoint, overlay_endpoint, status, last_seen_at) VALUES ($1, $2, $3, $4, $5, $6, $7, 'online', CURRENT_TIMESTAMP) ON CONFLICT(user_id, server_id) DO UPDATE SET device_name = excluded.device_name, lan_addresses = excluded.lan_addresses, wan_direct_endpoint = excluded.wan_direct_endpoint, overlay_endpoint = excluded.overlay_endpoint, status = 'online', last_seen_at = CURRENT_TIMESTAMP")
         .bind(Uuid::new_v4().to_string())
-        .bind(user.user_id.to_string())
+        .bind(user_id.to_string())
         .bind(server_id.to_string())
         .bind(body.device_name)
         .bind(lan_addresses)
         .bind(body.wan_direct_endpoint.clone())
         .bind(body.overlay_endpoint.clone())
-        .execute(&state.db_pool)
+        .execute(pool)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     REGISTRY_ACTIONS
         .with_label_values(&["register", "ok"])
         .inc();
     tracing::info!(
-        user = %user.user_id,
+        user = %user_id,
         server_id = %server_id,
         elapsed_ms = start.elapsed().as_millis(),
         lan = ?body.lan_addresses,
@@ -77,7 +88,7 @@ pub async fn register(
         "registry register"
     );
 
-    Ok(Json("ok"))
+    Ok(())
 }
 
 pub async fn list(

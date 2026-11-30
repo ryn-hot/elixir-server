@@ -1,13 +1,13 @@
 pub mod auth;
 pub mod error;
 pub mod handlers;
+pub mod open_routes;
+pub mod owner;
 
 use axum::{
     Router,
-    http::{Method, header},
     routing::{any, delete, get, patch, post, put},
 };
-use tower_http::cors::{Any, CorsLayer};
 
 use crate::state::AppState;
 
@@ -741,24 +741,14 @@ pub fn router(state: AppState) -> Router {
                 .put(handlers::profile::update_playback_interactions),
         )
         .merge(crate::live::router())
+        // After the last merge and before the state: every route the router has, whoever adds
+        // one later, asks for a sign-in the database still knows, except the routes written in
+        // open_routes::OPEN_ROUTES.
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            open_routes::require_sign_in,
+        ))
         .with_state(state)
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods([
-                    Method::GET,
-                    Method::POST,
-                    Method::PUT,
-                    Method::PATCH,
-                    Method::DELETE,
-                    Method::OPTIONS,
-                ])
-                .allow_headers([
-                    header::AUTHORIZATION,
-                    header::CONTENT_TYPE,
-                    header::HeaderName::from_static("x-elixir-csrf"),
-                ]),
-        )
 }
 
 fn marketplace_data_routes(state: &AppState) -> Router<AppState> {

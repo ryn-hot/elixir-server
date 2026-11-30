@@ -382,7 +382,8 @@ pub async fn retry_connection(
     Ok(Json(serde_json::json!({"schema_version":1,
         "requested":state.marketplace.connection_configuration_changed()})))
 }
-fn map_error(error: anyhow::Error) -> ApiError {
+/// Also gives the owner-only routes the shop's own "set-up needed" answer (`crate::http::owner`).
+pub(crate) fn map_error(error: anyhow::Error) -> ApiError {
     match error.downcast_ref::<ChangeError>() {
         Some(ChangeError::Invalid) => {
             ApiError::bad_request("invalid marketplace preferences or disclosure version")

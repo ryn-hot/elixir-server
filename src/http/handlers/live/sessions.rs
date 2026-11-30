@@ -4679,7 +4679,7 @@ mod tests {
             },
             library: LibraryConfig::default(),
             extensions: crate::config::ExtensionsConfig::default(),
-            auth: AuthConfig::default(),
+            auth: AuthConfig { signup: crate::config::SignupMode::Open, ..AuthConfig::default() },
             secrets: SecretsConfig {
                 master_key: Some(general_purpose::STANDARD.encode([20u8; 32])),
             },

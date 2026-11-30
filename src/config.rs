@@ -129,7 +129,8 @@ impl Settings {
             .set_default("server.port", default_port())?
             .set_default("network.mdns_enabled", true)?
             .set_default("network.mdns_name", default_mdns_name())?
-            .set_default("network.wan_enabled", true)?
+            // The router is asked to open a port only if the owner says so (one default, below).
+            .set_default("network.wan_enabled", NetworkConfig::default().wan_enabled)?
             .set_default("network.vpn.enabled", false)?
             .set_default("network.vpn.detect_host_vpn", true)?
             .set_default(
@@ -467,7 +468,9 @@ pub struct NetworkConfig {
     pub mdns_enabled: bool,
     #[serde(default = "default_mdns_name")]
     pub mdns_name: String,
-    #[serde(default = "default_true")]
+    /// Asks the router (UPnP, NAT-PMP) to open a port and learns the public address. Off unless
+    /// the owner turns it on.
+    #[serde(default = "default_false")]
     pub wan_enabled: bool,
     #[serde(default)]
     pub vpn: VpnConfig,
@@ -478,7 +481,7 @@ impl Default for NetworkConfig {
         Self {
             mdns_enabled: default_true(),
             mdns_name: default_mdns_name(),
-            wan_enabled: default_true(),
+            wan_enabled: default_false(),
             vpn: VpnConfig::default(),
         }
     }
