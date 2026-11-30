@@ -37,11 +37,13 @@ fn owner_only() -> ApiError {
 }
 
 /// The line the server writes at its start where it applies. It holds no secret.
-pub const OWNER_SETUP_WARNING: &str = "This server has more than one account and the add-on shop does not know the owner's home yet, so add-ons, the downloads' network protection and removals from the library are refused for everyone, or will be as soon as a second account signs in. Name the owner's home once with the marketplace-owner-setup command on this computer.";
+pub const OWNER_SETUP_WARNING: &str = "This server has more than one account and the add-on shop does not know the owner's home yet, so add-ons, the downloads' network protection and removals from the library are refused for everyone. Name the owner's home once with the marketplace-owner-setup command on this computer.";
 
 /// Whether the start's warning applies: more than one account, and no home stored for the
-/// add-on shop. Then every owner-only route answers the shop's 409 to everyone, the owner too,
-/// or will as soon as a second account has a home. Gives the line to write, or `None`.
+/// add-on shop. Every account owns a home (made with the account, or by the migration that
+/// brought homes in), so more than one account means more than one home, and every owner-only
+/// route then answers the shop's 409 to everyone, the owner too. Gives the line to write, or
+/// `None`.
 pub async fn owner_setup_warning(pool: &sqlx::AnyPool) -> anyhow::Result<Option<&'static str>> {
     let accounts: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS BIGINT) FROM users")
         .fetch_one(pool)
