@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -31,6 +31,9 @@ pub enum ApiError {
         code: &'static str,
         message: String,
         details: Option<Value>,
+        /// Headers the answer carries besides its body (for example
+        /// `Retry-After`).
+        headers: Vec<(HeaderName, HeaderValue)>,
     },
     Internal(String),
 }
@@ -69,6 +72,7 @@ impl ApiError {
             code,
             message: msg.into(),
             details: Some(details),
+            headers: Vec::new(),
         }
     }
 
@@ -83,7 +87,17 @@ impl ApiError {
             code,
             message: msg.into(),
             details,
+            headers: Vec::new(),
         }
+    }
+
+    /// Adds a header to a structured error's answer. Only a structured error
+    /// carries headers; on any other this does nothing.
+    pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        if let ApiError::Structured { headers, .. } = &mut self {
+            headers.push((name, value));
+        }
+        self
     }
 
     pub fn internal(msg: impl Into<String>) -> Self {
@@ -95,6 +109,7 @@ pub type ApiResult<T> = Result<T, ApiError>;
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let mut extra_headers = Vec::new();
         let (status, code, message, details) = match self {
             ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg, None),
             ApiError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "unauthorized", msg, None),
@@ -109,7 +124,11 @@ impl IntoResponse for ApiError {
                 code,
                 message,
                 details,
-            } => (status, code, message, details),
+                headers,
+            } => {
+                extra_headers = headers;
+                (status, code, message, details)
+            }
             ApiError::Internal(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
@@ -124,7 +143,11 @@ impl IntoResponse for ApiError {
             details,
         });
 
-        (status, body).into_response()
+        let mut response = (status, body).into_response();
+        for (name, value) in extra_headers {
+            response.headers_mut().insert(name, value);
+        }
+        response
     }
 }
 

@@ -6,6 +6,7 @@ use axum::{
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use uuid::Uuid;
 
 use crate::{
@@ -14,6 +15,7 @@ use crate::{
         home_profiles::{HomeMemberStatus, HomeProfileRepository, HomeRole, ProfileType},
         one_time_code::{OneTimeCode, constant_time_eq},
         sessions::{AuthSessionError, LoginContext, LoginTokens},
+        tries::WaitFirst,
     },
     authz::{AuthorizationRepository, Capability},
     config::SignupMode,
@@ -179,7 +181,7 @@ pub struct PasswordResetCompleteRequest {
 pub async fn login(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<LoginRequest>,
+    Json(mut body): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     if body.email.trim().is_empty() || body.password.is_empty() {
         return Err(ApiError::bad_request("email and password are required"));
@@ -192,6 +194,13 @@ pub async fn login(
     }
 
     let email = body.email.trim().to_lowercase();
+    // Asked before the password is looked at: during a wait even the right
+    // password is refused, so the wait says nothing about a guess.
+    state
+        .auth_service
+        .tries()
+        .admit_sign_in(&email)
+        .map_err(too_many_tries)?;
     let user: Option<LoginRow> =
         sqlx::query_as("SELECT id, password_hash FROM users WHERE email = $1 LIMIT 1")
             .bind(&email)
@@ -199,11 +208,29 @@ pub async fn login(
             .await
             .map_err(|error| database_error("load account for login", error))?;
 
-    let user = user.ok_or_else(|| ApiError::unauthorized("invalid credentials"))?;
+    // An email the server does not know gets the same real check, against a
+    // stand-in hash, and the same answer as a wrong password.
+    let (user_id, stored_hash) = match user {
+        Some(user) => (Some(user.id), Some(user.password_hash)),
+        None => (None, None),
+    };
+    let password = std::mem::take(&mut body.password);
+    tokio::task::spawn_blocking(move || match stored_hash {
+        Some(stored_hash) => verify_password(&password, &stored_hash),
+        None => {
+            let _ = verify_password(&password, stand_in_password_hash());
+            Err(ApiError::unauthorized("invalid credentials"))
+        }
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(error = %error, "password verifier task failed");
+        ApiError::internal("authentication service unavailable")
+    })??;
+    let user_id = user_id.ok_or_else(|| ApiError::unauthorized("invalid credentials"))?;
+    state.auth_service.tries().sign_in_succeeded(&email);
 
-    verify_password(&body.password, &user.password_hash)?;
-
-    let user_id = Uuid::parse_str(&user.id).map_err(|_| ApiError::internal("invalid user id"))?;
+    let user_id = Uuid::parse_str(&user_id).map_err(|_| ApiError::internal("invalid user id"))?;
     let tokens = state
         .auth_service
         .issue_login_tokens(
@@ -227,7 +254,7 @@ pub async fn login(
 pub async fn signup(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<SignupRequest>,
+    Json(mut body): Json<SignupRequest>,
 ) -> ApiResult<Response> {
     let first_account = state.settings.auth.signup == SignupMode::FirstAccount;
     // Closed before any look at the fields, so the answer says nothing about
@@ -258,6 +285,13 @@ pub async fn signup(
                 None,
             ));
         };
+        // Asked only where a code would be compared; during a wait the code
+        // is not looked at.
+        state
+            .auth_service
+            .tries()
+            .admit_setup_code()
+            .map_err(too_many_tries)?;
         if !state.auth_service.setup_code_matches(presented) {
             return Err(ApiError::structured(
                 StatusCode::FORBIDDEN,
@@ -266,11 +300,12 @@ pub async fn signup(
                 None,
             ));
         }
+        state.auth_service.tries().setup_code_succeeded();
     }
 
     let email = body.email.trim().to_lowercase();
     let user_id = Uuid::new_v4();
-    let password_hash = hash_password(&body.password)?;
+    let password_hash = hash_password_off_thread(std::mem::take(&mut body.password)).await?;
     let context = login_context(
         body.remember_device,
         body.device_name,
@@ -536,13 +571,19 @@ pub async fn start_password_reset(
 
 pub async fn complete_password_reset(
     State(state): State<AppState>,
-    Json(body): Json<PasswordResetCompleteRequest>,
+    Json(mut body): Json<PasswordResetCompleteRequest>,
 ) -> ApiResult<Json<&'static str>> {
     if body.new_password.len() < 8 {
         return Err(ApiError::bad_request(
             "new password must be at least 8 characters",
         ));
     }
+    // Asked before the code is looked up.
+    state
+        .auth_service
+        .tries()
+        .admit_reset_code()
+        .map_err(too_many_tries)?;
     #[derive(sqlx::FromRow)]
     struct ResetRow {
         user_id: String,
@@ -561,7 +602,7 @@ pub async fn complete_password_reset(
             tracing::error!(error = %error, "password-reset fingerprint failed");
             ApiError::internal("authentication service unavailable")
         })?;
-    let new_hash = hash_password(&body.new_password)?;
+    let new_hash = hash_password_off_thread(std::mem::take(&mut body.new_password)).await?;
     let mut transaction = state
         .db_pool
         .begin()
@@ -620,6 +661,7 @@ pub async fn complete_password_reset(
         .commit()
         .await
         .map_err(|error| database_error("commit password reset", error))?;
+    state.auth_service.tries().reset_code_succeeded();
     for event_id in revocation_event_ids {
         state
             .auth_service
@@ -627,6 +669,54 @@ pub async fn complete_password_reset(
     }
 
     Ok(Json("ok"))
+}
+
+/// Too many tries: 429 with the whole seconds still to wait.
+fn too_many_tries(wait: WaitFirst) -> ApiError {
+    ApiError::structured(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too_many_tries",
+        "Too many tries. Wait a little and try again.",
+        None,
+    )
+    .with_header(
+        header::RETRY_AFTER,
+        HeaderValue::from(wait.retry_after_seconds()),
+    )
+    .with_header(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, private"),
+    )
+    .with_header(header::PRAGMA, HeaderValue::from_static("no-cache"))
+}
+
+/// A hash no password matches, for an email the server does not know: of 32
+/// random bytes held nowhere, made once with the same hashing settings as
+/// real passwords.
+fn stand_in_password_hash() -> &'static str {
+    static STAND_IN: OnceLock<String> = OnceLock::new();
+    STAND_IN.get_or_init(|| {
+        use argon2::password_hash::SaltString;
+        use argon2::{Argon2, PasswordHasher};
+        use rand_core::{OsRng, RngCore};
+
+        let mut unknowable = [0u8; 32];
+        OsRng.fill_bytes(&mut unknowable);
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(&unknowable, &salt)
+            .map(|hash| hash.to_string())
+            .unwrap_or_default()
+    })
+}
+
+async fn hash_password_off_thread(password: String) -> ApiResult<String> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "password hashing task failed");
+            ApiError::internal("failed to hash password")
+        })?
 }
 
 fn default_remember_device() -> bool {

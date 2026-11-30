@@ -1358,3 +1358,398 @@ async fn doors_the_health_answer_says_five_things_with_and_without_an_account() 
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------
+// S8: tries are counted and slowed. Each test stops the counts' clock and moves it; none waits.
+// ---------------------------------------------------------------------------------------------
+
+const WRONG_PASSWORD: &str = "not-the-fixture-password";
+
+fn too_many_tries_body() -> Value {
+    json!({"code": "too_many_tries", "message": "Too many tries. Wait a little and try again."})
+}
+
+async fn sign_in(app: &Router, email: &str, password: &str) -> Result<Response<Body>> {
+    send(
+        app,
+        post_json(
+            "/api/v1/auth/login",
+            json!({"email": email, "password": password}),
+        )?,
+    )
+    .await
+}
+
+/// A refusal for too many tries: 429, the seconds to wait, the body and the no-store headers.
+async fn assert_wait(response: Response<Body>, seconds: u64, what: &str) -> Result<()> {
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{what}");
+    let headers = response.headers();
+    assert_eq!(
+        headers
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()),
+        Some(seconds.to_string().as_str()),
+        "{what}"
+    );
+    assert_eq!(
+        headers
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store, private"),
+        "{what}"
+    );
+    assert_eq!(
+        headers.get("pragma").and_then(|value| value.to_str().ok()),
+        Some("no-cache"),
+        "{what}"
+    );
+    assert_eq!(json_of(response).await?, too_many_tries_body(), "{what}");
+    Ok(())
+}
+
+async fn wrong_sign_ins(app: &Router, email: &str, times: usize) -> Result<()> {
+    for attempt in 1..=times {
+        let response = sign_in(app, email, WRONG_PASSWORD).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "wrong password {attempt}"
+        );
+    }
+    Ok(())
+}
+
+/// A server whose counts' clock stands still until the test moves it.
+async fn tries_server(settings: Settings) -> Result<(AppState, Router)> {
+    let (state, app) = server_with(settings).await?;
+    state.auth_service.move_try_clock(std::time::Duration::ZERO);
+    Ok((state, app))
+}
+
+fn move_clock(state: &AppState, seconds: u64) {
+    state
+        .auth_service
+        .move_try_clock(std::time::Duration::from_secs(seconds));
+}
+
+#[tokio::test]
+async fn doors_tries_the_sixth_wrong_password_waits_and_the_right_one_waits_too() -> Result<()> {
+    let (state, app) = tries_server(settings()).await?;
+    let (email, _token) = sign_up(&app).await?;
+    wrong_sign_ins(&app, &email, 5).await?;
+    assert_wait(
+        sign_in(&app, &email, WRONG_PASSWORD).await?,
+        30,
+        "the sixth wrong password",
+    )
+    .await?;
+    assert_wait(
+        sign_in(&app, &email, PASSWORD).await?,
+        30,
+        "the right password during the wait",
+    )
+    .await?;
+    // The email is counted as typed in another case, with spaces around it.
+    assert_wait(
+        sign_in(&app, &format!("  {}  ", email.to_uppercase()), PASSWORD).await?,
+        30,
+        "the same email in capitals",
+    )
+    .await?;
+    move_clock(&state, 29);
+    assert_wait(
+        sign_in(&app, &email, PASSWORD).await?,
+        1,
+        "a second before the end",
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn doors_tries_after_the_wait_the_right_password_signs_in_and_clears_the_count() -> Result<()>
+{
+    let (state, app) = tries_server(settings()).await?;
+    let (email, _token) = sign_up(&app).await?;
+    wrong_sign_ins(&app, &email, 5).await?;
+    move_clock(&state, 30);
+    let signed_in = sign_in(&app, &email, PASSWORD).await?;
+    assert_eq!(signed_in.status(), StatusCode::OK);
+    // Cleared: five wrong ones are needed again, and the wait starts again at 30 seconds.
+    wrong_sign_ins(&app, &email, 5).await?;
+    assert_wait(
+        sign_in(&app, &email, WRONG_PASSWORD).await?,
+        30,
+        "a new first wait",
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn doors_tries_each_wait_after_the_last_doubles_up_to_fifteen_minutes() -> Result<()> {
+    let (state, app) = tries_server(settings()).await?;
+    let (email, _token) = sign_up(&app).await?;
+    wrong_sign_ins(&app, &email, 5).await?;
+    let waits = [30u64, 60, 120, 240, 480, 900];
+    for (index, wait) in waits.iter().enumerate() {
+        assert_wait(
+            sign_in(&app, &email, WRONG_PASSWORD).await?,
+            *wait,
+            &format!("wait {}", index + 1),
+        )
+        .await?;
+        move_clock(&state, *wait);
+        if index + 1 < waits.len() {
+            // One more wrong password after the wait has run out starts the next wait.
+            wrong_sign_ins(&app, &email, 1).await?;
+        }
+    }
+    // After the longest wait, with no failure for 15 minutes, the count is forgotten.
+    wrong_sign_ins(&app, &email, 4).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn doors_tries_another_email_is_not_touched_by_one_emails_wait() -> Result<()> {
+    let (_state, app) = tries_server(settings()).await?;
+    let (waiting, _token) = sign_up(&app).await?;
+    let (other, _token) = sign_up(&app).await?;
+    wrong_sign_ins(&app, &waiting, 5).await?;
+    assert_wait(
+        sign_in(&app, &waiting, PASSWORD).await?,
+        30,
+        "the email in its wait",
+    )
+    .await?;
+    wrong_sign_ins(&app, &other, 1).await?;
+    let response = sign_in(&app, &other, PASSWORD).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(())
+}
+
+/// Status, headers but the date, and body, to compare two answers.
+async fn whole_answer(
+    response: Response<Body>,
+) -> Result<(StatusCode, Vec<(String, String)>, Vec<u8>)> {
+    let status = response.status();
+    let mut headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| name.as_str() != "date")
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap_or("").to_owned()))
+        .collect();
+    headers.sort();
+    let body = body::to_bytes(response.into_body(), 1 << 20)
+        .await?
+        .to_vec();
+    Ok((status, headers, body))
+}
+
+#[tokio::test]
+async fn doors_tries_an_unknown_email_gets_the_same_answers_as_a_known_one_with_a_wrong_password()
+-> Result<()> {
+    let (_state, app) = tries_server(settings()).await?;
+    let (known, _token) = sign_up(&app).await?;
+    let unknown = format!("nobody-{}@example.test", Uuid::new_v4());
+    for attempt in 1..=6 {
+        let for_known = whole_answer(sign_in(&app, &known, WRONG_PASSWORD).await?).await?;
+        let for_unknown = whole_answer(sign_in(&app, &unknown, WRONG_PASSWORD).await?).await?;
+        assert_eq!(for_known, for_unknown, "try {attempt}");
+        let expected = if attempt < 6 {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        assert_eq!(for_unknown.0, expected, "try {attempt}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn doors_tries_wrong_reset_codes_are_slowed_for_the_whole_server() -> Result<()> {
+    use elixir_server::auth::one_time_code::OneTimeCode;
+    let (state, app) = tries_server(settings()).await?;
+    let (email, _token) = sign_up(&app).await?;
+    let issued = elixir_server::auth::password_reset::issue_password_reset_code(
+        &state.db_pool,
+        &state.auth_service,
+        &email,
+    )
+    .await?
+    .context("a reset code for the account")?;
+    let complete = |code: String| {
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                post_json(
+                    "/api/v1/auth/reset/complete",
+                    json!({"token": code, "new_password": "a-new-fixture-password"}),
+                )?,
+            )
+            .await
+        }
+    };
+    let wrong_code = || {
+        let mut wrong = OneTimeCode::generate();
+        while wrong == issued.code {
+            wrong = OneTimeCode::generate();
+        }
+        wrong.display()
+    };
+    for attempt in 1..=5 {
+        let response = complete(wrong_code()).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "wrong code {attempt}"
+        );
+        assert_eq!(json_of(response).await?["message"], "invalid token");
+    }
+    assert_wait(complete(wrong_code()).await?, 30, "the sixth wrong code").await?;
+    assert_wait(
+        complete(issued.code.display()).await?,
+        30,
+        "the right code during the wait",
+    )
+    .await?;
+    move_clock(&state, 30);
+    let finished = complete(issued.code.display()).await?;
+    assert_eq!(finished.status(), StatusCode::OK);
+    // The right code cleared the count.
+    for attempt in 1..=5 {
+        let response = complete(wrong_code()).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "again {attempt}"
+        );
+    }
+    assert_wait(complete(wrong_code()).await?, 30, "a new first wait").await?;
+    Ok(())
+}
+
+fn first_account_settings() -> Settings {
+    let mut settings = settings();
+    settings.auth.signup = SignupMode::FirstAccount;
+    settings
+}
+
+async fn first_sign_up(
+    app: &Router,
+    setup_code: Option<&str>,
+    password: &str,
+) -> Result<Response<Body>> {
+    let mut request = json!({"email": "first@example.test", "password": password});
+    if let Some(code) = setup_code {
+        request["setup_code"] = json!(code);
+    }
+    send(app, post_json("/api/v1/auth/signup", request)?).await
+}
+
+async fn assert_code(
+    response: Response<Body>,
+    status: StatusCode,
+    code: &str,
+    what: &str,
+) -> Result<()> {
+    assert_eq!(response.status(), status, "{what}");
+    assert_eq!(json_of(response).await?["code"], code, "{what}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn doors_tries_wrong_set_up_codes_are_slowed_and_the_right_one_after_the_wait_makes_the_first_account()
+-> Result<()> {
+    use elixir_server::auth::one_time_code::OneTimeCode;
+    let (state, app) = tries_server(first_account_settings()).await?;
+    let code = OneTimeCode::generate();
+    state.auth_service.install_setup_code(&code);
+    let mut wrong = OneTimeCode::generate();
+    while wrong == code {
+        wrong = OneTimeCode::generate();
+    }
+    for attempt in 1..=5 {
+        let response = first_sign_up(&app, Some(&wrong.display()), PASSWORD).await?;
+        assert_code(
+            response,
+            StatusCode::FORBIDDEN,
+            "setup_code_wrong",
+            &format!("wrong {attempt}"),
+        )
+        .await?;
+    }
+    let sixth = first_sign_up(&app, Some(&wrong.display()), PASSWORD).await?;
+    assert_wait(sixth, 30, "the sixth wrong set-up code").await?;
+    let right_too_soon = first_sign_up(&app, Some(&code.display()), PASSWORD).await?;
+    assert_wait(right_too_soon, 30, "the right code during the wait").await?;
+    assert!(state.auth_service.setup_code_pending());
+    move_clock(&state, 30);
+    let made = first_sign_up(&app, Some(&code.display()), PASSWORD).await?;
+    assert_eq!(made.status(), StatusCode::OK);
+    assert!(!state.auth_service.setup_code_pending());
+    Ok(())
+}
+
+#[tokio::test]
+async fn doors_tries_a_sign_up_without_a_set_up_code_is_not_counted() -> Result<()> {
+    use elixir_server::auth::one_time_code::OneTimeCode;
+    let (state, app) = tries_server(first_account_settings()).await?;
+    let code = OneTimeCode::generate();
+    state.auth_service.install_setup_code(&code);
+    let mut wrong = OneTimeCode::generate();
+    while wrong == code {
+        wrong = OneTimeCode::generate();
+    }
+    for attempt in 1..=4 {
+        let response = first_sign_up(&app, Some(&wrong.display()), PASSWORD).await?;
+        assert_code(
+            response,
+            StatusCode::FORBIDDEN,
+            "setup_code_wrong",
+            &format!("wrong {attempt}"),
+        )
+        .await?;
+    }
+    for attempt in 1..=3 {
+        let response = first_sign_up(&app, None, PASSWORD).await?;
+        assert_code(
+            response,
+            StatusCode::FORBIDDEN,
+            "setup_code_required",
+            &format!("no code {attempt}"),
+        )
+        .await?;
+        // A password too short is the fields' own 400, not a guess.
+        let response = first_sign_up(&app, Some(&wrong.display()), "short").await?;
+        assert_code(
+            response,
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            &format!("short {attempt}"),
+        )
+        .await?;
+    }
+    // The fifth wrong code is still answered as wrong; only the sixth try waits.
+    let fifth = first_sign_up(&app, Some(&wrong.display()), PASSWORD).await?;
+    assert_code(
+        fifth,
+        StatusCode::FORBIDDEN,
+        "setup_code_wrong",
+        "the fifth wrong code",
+    )
+    .await?;
+    let sixth = first_sign_up(&app, Some(&code.display()), PASSWORD).await?;
+    assert_wait(sixth, 30, "the sixth try").await?;
+    // Without a code, the answer stays the one that asks for the code.
+    let without = first_sign_up(&app, None, PASSWORD).await?;
+    assert_code(
+        without,
+        StatusCode::FORBIDDEN,
+        "setup_code_required",
+        "no code during the wait",
+    )
+    .await?;
+    Ok(())
+}

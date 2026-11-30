@@ -5,6 +5,7 @@ pub mod password_reset;
 pub mod revocation;
 pub mod sessions;
 pub mod signing_key;
+pub(crate) mod tries;
 
 use std::sync::Arc;
 
@@ -55,6 +56,7 @@ pub struct AuthService {
     csrf_key: Arc<[u8]>,
     reset_code_key: Arc<[u8]>,
     setup_code: Arc<first_account::SetupCodeSlot>,
+    tries: Arc<tries::TryLimiter>,
     revocation_notifier: AuthorizationRevocationNotifier,
     config: AuthConfig,
 }
@@ -92,9 +94,22 @@ impl AuthService {
             csrf_key,
             reset_code_key,
             setup_code: Arc::new(first_account::SetupCodeSlot::default()),
+            tries: Arc::new(tries::TryLimiter::new()),
             revocation_notifier: AuthorizationRevocationNotifier::new(),
             config,
         })
+    }
+
+    /// The counts of wrong passwords and wrong codes, shared by every clone.
+    pub(crate) fn tries(&self) -> &tries::TryLimiter {
+        &self.tries
+    }
+
+    /// For tests only: moves the clock the counts of tries read, which from
+    /// then on stands still but for these moves. No real waiting in a test.
+    #[doc(hidden)]
+    pub fn move_try_clock(&self, by: std::time::Duration) {
+        self.tries.move_clock(by);
     }
 
     pub fn authorization_revocation_notifier(&self) -> AuthorizationRevocationNotifier {
