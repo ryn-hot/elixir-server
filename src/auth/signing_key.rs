@@ -4,9 +4,11 @@
 //! at its first start. No run mode signs with a text written in the source,
 //! and the text earlier versions used when no key was set is refused.
 //!
-//! The server's start and the `password-reset` command both call
-//! [`resolve_signing_key`], so a reset code the command makes is one the
-//! server accepts.
+//! The server's start calls [`resolve_signing_key`], which makes the key file
+//! when there is none. The `password-reset` command calls
+//! [`read_existing_signing_key`], which takes the same key the same way but
+//! never makes one: run from elsewhere, or before the server's first start, it
+//! stops instead of signing with a key the server does not have.
 use std::{
     fs,
     io::{ErrorKind, Write},
@@ -57,6 +59,25 @@ pub fn resolve_signing_key(settings: &mut Settings) -> Result<SigningKeySource> 
     let (key, source) = load_or_create_signing_key(&path)?;
     settings.auth.access_token_secret = key.as_str().to_string();
     Ok(source)
+}
+
+/// For the `password-reset` command: the key set in the configuration, or the
+/// key file that exists. Reads and never makes: without either it refuses with
+/// plain words that say where it looked. Never logs the key.
+pub fn read_existing_signing_key(settings: &mut Settings) -> Result<SigningKeySource> {
+    ensure_not_retired_built_in_key(&settings.auth.access_token_secret)?;
+    if !settings.auth.access_token_secret.is_empty() {
+        return Ok(SigningKeySource::Configured);
+    }
+    let path = signing_key_path(&settings.extensions.storage_root);
+    let Some(key) = read_signing_key(&path)? else {
+        bail!(
+            "No signing key was found at {}. Start the server once, or run this command from the server's folder with the server's settings.",
+            path.display()
+        );
+    };
+    settings.auth.access_token_secret = key.as_str().to_string();
+    Ok(SigningKeySource::ReadFromFile)
 }
 
 pub(crate) fn is_retired_built_in_key(secret: &str) -> bool {

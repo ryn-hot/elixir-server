@@ -196,7 +196,13 @@ fn routes_in(source: &str, into: &mut BTreeMap<String, BTreeSet<String>>) {
     }
 }
 
-/// The router's routes, read from the files the router is built from.
+/// The router's routes, read from three source files, not from the built router:
+/// `src/http/mod.rs` (up to its tests), `src/live/mod.rs` and the shop's route builders in
+/// `src/http/handlers/marketplace/installation.rs`. A route written in any other file is not
+/// walked. What makes that safe is held by
+/// `doors_the_sign_in_layer_is_last_and_covers_every_router_the_walk_reads`: in `router()` only
+/// `.with_state` follows the layer, `src/http/mod.rs` merges exactly the routers read here, and
+/// `src/main.rs` adds nothing to what `router()` returns.
 fn every_route() -> BTreeMap<String, BTreeSet<String>> {
     let mut routes = BTreeMap::new();
     let http = include_str!("../src/http/mod.rs");
@@ -289,29 +295,268 @@ async fn doors_every_route_of_the_router_refuses_a_request_without_a_sign_in_but
     state.settings = std::sync::Arc::new(settings);
     let app = router(state.clone());
 
-    let mut wrong = Vec::new();
-    for pattern in routes.keys() {
-        let uri = concrete(pattern);
-        for method in WALKED_METHODS {
-            let request = Request::builder()
-                .method(method)
-                .uri(&uri)
-                .header("content-type", "application/json")
-                .body(Body::from("{}"))?;
-            let response = send(&app, request).await?;
-            let status = response.status();
-            let open = SPEC_OPEN.contains(&(method, pattern.as_str()));
-            if open {
-                if status == StatusCode::UNAUTHORIZED {
-                    wrong.push(format!("{method} {pattern}: open, but 401"));
-                }
-            } else if status != StatusCode::UNAUTHORIZED {
-                wrong.push(format!("{method} {pattern}: {status} without a sign-in"));
+    // The order and the stop are on purpose. Should a route ever sit outside the layer, this
+    // walk would reach its handler as a caller without a sign-in; on this computer that once
+    // reached the container runtime's reset. So: first GET of every pattern, which shows such a
+    // route (405 or a real answer in place of 401) before any other method is sent anywhere;
+    // then the other methods, starting with a closed route whose handler, if reached, only
+    // answers (a made-up item). The walk stops at the first wrong answer. Never run it against
+    // a router without the layer.
+    let first_other = ("DELETE", "/api/v1/library/items/:id");
+    assert!(
+        routes
+            .get(first_other.1)
+            .is_some_and(|methods| methods.contains(first_other.0)),
+        "the harmless first pair is a route of the router"
+    );
+    let mut order: Vec<(&str, &str)> = routes
+        .keys()
+        .map(|pattern| ("GET", pattern.as_str()))
+        .collect();
+    order.push(first_other);
+    for method in WALKED_METHODS.into_iter().filter(|method| *method != "GET") {
+        for pattern in routes.keys() {
+            if (method, pattern.as_str()) != first_other {
+                order.push((method, pattern.as_str()));
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(order.len(), routes.len() * WALKED_METHODS.len());
+
+    for (method, pattern) in order {
+        let request = Request::builder()
+            .method(method)
+            .uri(concrete(pattern))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))?;
+        let status = send(&app, request).await?.status();
+        if SPEC_OPEN.contains(&(method, pattern)) {
+            assert_ne!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{method} {pattern}: open, but 401"
+            );
+        } else {
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{method} {pattern}: {status} without a sign-in"
+            );
+        }
+    }
     Ok(())
+}
+
+/// The faults in the structure the sign-in layer relies on, read from the texts of
+/// `src/http/mod.rs` and `src/main.rs`. Empty when the structure holds.
+fn layer_structure_faults(http_mod: &str, main_rs: &str) -> Vec<String> {
+    let mut faults = Vec::new();
+    let http = &http_mod[..http_mod.find("#[cfg(test)]").unwrap_or(http_mod.len())];
+
+    // In router(), nothing follows `.route_layer(` but `.with_state`.
+    let signature = "pub fn router(state: AppState) -> Router {";
+    match http.find(signature) {
+        None => faults.push("src/http/mod.rs has no router()".to_owned()),
+        Some(start) => {
+            let end = http[start..]
+                .find("\n}\n")
+                .map_or(http.len(), |offset| start + offset);
+            let body = &http[start + signature.len()..end];
+            let layers = body.matches(".route_layer(").count();
+            if layers != 1 {
+                faults.push(format!("router() has {layers} route_layer calls, not 1"));
+            } else {
+                let at = body.find(".route_layer(").unwrap_or(0);
+                let after = &body[at..];
+                match call_arguments(after, ".route_layer(") {
+                    None => faults.push("the route_layer call does not end".to_owned()),
+                    Some((_, rest)) => {
+                        let rest: String = rest.split_whitespace().collect();
+                        if rest != ".with_state(state)" {
+                            faults.push(format!("after the layer in router(): {rest}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // src/http/mod.rs merges exactly the routers the walk reads, and nests nothing.
+    let mut merged = Vec::new();
+    let mut rest = http;
+    while let Some(at) = rest.find(".merge(") {
+        match call_arguments(&rest[at..], ".merge(") {
+            Some((argument, after)) => {
+                merged.push(argument.split_whitespace().collect::<String>());
+                rest = after;
+            }
+            None => {
+                faults.push("a merge call does not end".to_owned());
+                break;
+            }
+        }
+    }
+    let expected = [
+        "marketplace_data_routes(&state)",
+        "crate::live::router()",
+        "handlers::marketplace::installation_read_routes()",
+        "handlers::marketplace::installation_routes()",
+    ];
+    if merged != expected {
+        faults.push(format!("src/http/mod.rs merges {merged:?}, not {expected:?}"));
+    }
+    for call in [
+        ".nest(",
+        ".nest_service(",
+        ".fallback(",
+        ".fallback_service(",
+        ".route_service(",
+    ] {
+        if http.contains(call) {
+            faults.push(format!("src/http/mod.rs calls {call}"));
+        }
+    }
+
+    // src/main.rs adds no route, merge, nest, fallback or layer to what router() returns.
+    for call in [
+        ".route(",
+        ".route_service(",
+        ".route_layer(",
+        ".merge(",
+        ".nest(",
+        ".nest_service(",
+        ".fallback(",
+        ".fallback_service(",
+        ".layer(",
+        ".with_state(",
+    ] {
+        if main_rs.contains(call) {
+            faults.push(format!("src/main.rs calls {call}"));
+        }
+    }
+    let calls = main_rs.matches("router(").count();
+    if calls != 1 || !main_rs.contains("let app = router(state.clone());") {
+        faults.push("src/main.rs does not take router() exactly once, as it is".to_owned());
+    }
+    let uses = word_uses(main_rs, "app");
+    if uses != 2 || !main_rs.contains("axum::serve(listener, app)") {
+        faults.push(format!(
+            "src/main.rs uses `app` {uses} times, not only to serve it"
+        ));
+    }
+    faults
+}
+
+/// The text inside the call that `text` starts with, and the text after the call.
+fn call_arguments<'a>(text: &'a str, call: &str) -> Option<(&'a str, &'a str)> {
+    let inside = text.strip_prefix(call)?;
+    let mut depth = 1;
+    for (index, byte) in inside.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&inside[..index], &inside[index + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// How many times `word` stands alone in `text` (not as part of a longer name).
+fn word_uses(text: &str, word: &str) -> usize {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(word)
+        .filter(|(at, _)| {
+            let before = text[..*at].chars().last();
+            let after = text[at + word.len()..].chars().next();
+            !before.is_some_and(is_name) && !after.is_some_and(is_name)
+        })
+        .count()
+}
+
+#[test]
+fn doors_the_sign_in_layer_is_last_and_covers_every_router_the_walk_reads() {
+    let http = include_str!("../src/http/mod.rs");
+    let main = include_str!("../src/main.rs");
+    let faults = layer_structure_faults(http, main);
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+
+    // The check refuses what it is there to refuse. These texts are made here; nothing is
+    // built or run from them.
+    let tail = "        .with_state(state)\n}\n";
+    assert!(http.contains(tail));
+    let route_after_layer = http.replacen(
+        tail,
+        "        .route(\"/doors-later\", get(handlers::health::healthcheck))\n        .with_state(state)\n}\n",
+        1,
+    );
+    let layer_after_layer = http.replacen(
+        tail,
+        "        .layer(axum::extract::DefaultBodyLimit::max(4096))\n        .with_state(state)\n}\n",
+        1,
+    );
+    let first_merge = ".merge(crate::live::router())";
+    assert!(http.contains(first_merge));
+    let another_merge = http.replacen(
+        first_merge,
+        ".merge(crate::live::router())\n        .merge(handlers::later::later_routes())",
+        1,
+    );
+    let a_fallback = http.replacen(
+        first_merge,
+        ".merge(crate::live::router())\n        .fallback(handlers::health::healthcheck)",
+        1,
+    );
+    for (what, doctored) in [
+        ("a route after the layer", route_after_layer),
+        ("a layer after the layer", layer_after_layer),
+        ("another merge", another_merge),
+        ("a fallback", a_fallback),
+    ] {
+        assert_ne!(doctored, http, "{what}: the text was changed");
+        assert!(
+            !layer_structure_faults(&doctored, main).is_empty(),
+            "{what} is refused"
+        );
+    }
+    let served = "let app = router(state.clone());";
+    assert!(main.contains(served));
+    for (what, doctored) in [
+        (
+            "a route added in main",
+            main.replacen(
+                served,
+                "let app = router(state.clone()).route(\"/doors-later\", get(later));",
+                1,
+            ),
+        ),
+        (
+            "a layer added in main",
+            main.replacen(
+                served,
+                "let app = router(state.clone());\n    let app = app.layer(later_layer());",
+                1,
+            ),
+        ),
+        (
+            "a router nested in main",
+            main.replacen(
+                served,
+                "let app = Router::new().nest(\"/later\", router(state.clone()));",
+                1,
+            ),
+        ),
+    ] {
+        assert_ne!(doctored, main, "{what}: the text was changed");
+        assert!(
+            !layer_structure_faults(http, &doctored).is_empty(),
+            "{what} is refused"
+        );
+    }
 }
 
 #[tokio::test]
@@ -471,6 +716,54 @@ async fn doors_a_sign_in_ended_by_a_finished_password_reset_is_refused() -> Resu
 
     let after = send(&app, get_signed_in("/api/v1/me/servers", &token)?).await?;
     assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn doors_a_reset_code_is_taken_without_its_dashes_or_with_spaces_and_lives_fifteen_minutes()
+-> Result<()> {
+    let (state, app) = server().await?;
+    let (email, _token) = sign_up(&app).await?;
+    for (how, separator) in [("without dashes", ""), ("with spaces", " ")] {
+        let before = chrono::Utc::now();
+        let issued = elixir_server::auth::password_reset::issue_password_reset_code(
+            &state.db_pool,
+            &state.auth_service,
+            &email,
+        )
+        .await?
+        .context("a reset code for the account")?;
+        let after = chrono::Utc::now();
+
+        // The life stored with the code, read from its row.
+        let stored: Vec<String> = sqlx::query_scalar(
+            "SELECT CAST(expires_at AS TEXT) FROM password_resets WHERE used = FALSE",
+        )
+        .fetch_all(&state.db_pool)
+        .await?;
+        assert_eq!(stored.len(), 1, "{how}");
+        let expires = chrono::DateTime::parse_from_rfc3339(&stored[0])?.with_timezone(&chrono::Utc);
+        let life = chrono::Duration::minutes(15);
+        assert!(
+            before + life <= expires && expires <= after + life,
+            "{how}: the code lives 15 minutes"
+        );
+
+        let typed = issued.code.display().replace('-', separator);
+        assert!(!typed.contains('-'), "{how}");
+        let password = format!("a-new-fixture-password-{}", how.replace(' ', "-"));
+        let reset = send(
+            &app,
+            post_json(
+                "/api/v1/auth/reset/complete",
+                json!({"token": typed, "new_password": password}),
+            )?,
+        )
+        .await?;
+        assert_eq!(reset.status(), StatusCode::OK, "{how}");
+        let signed_in = sign_in(&app, &email, &password).await?;
+        assert_eq!(signed_in.status(), StatusCode::OK, "{how}: the new password signs in");
+    }
     Ok(())
 }
 
@@ -678,20 +971,26 @@ fn methods_of(method: &str) -> Vec<&str> {
 }
 
 /// Every owner-only method-and-pattern pair of the router. The first is one whose handler, if
-/// it were reached, only answers (a made-up item): a walk that is not refused stops there.
+/// it were reached, only answers (a made-up item); then every GET, which reads; then the other
+/// methods. The walks assert each answer as it comes, so a walk that is not refused stops at
+/// its first wrong answer, before any method that changes something is sent elsewhere.
 fn owner_only_pairs() -> Vec<(String, String)> {
     let first = ("DELETE".to_owned(), "/api/v1/library/items/:id".to_owned());
-    let mut pairs = vec![first.clone()];
+    let mut rest = Vec::new();
     for (pattern, methods) in every_route() {
         for method in &methods {
             for method in methods_of(method) {
                 let pair = (method.to_owned(), pattern.clone());
                 if spec_owner_only(method, &pattern) && pair != first {
-                    pairs.push(pair);
+                    rest.push(pair);
                 }
             }
         }
     }
+    // A stable sort: the GETs first, each group in the order the routes were read.
+    rest.sort_by_key(|(method, _)| method != "GET");
+    let mut pairs = vec![first];
+    pairs.extend(rest);
     pairs
 }
 
@@ -807,6 +1106,16 @@ async fn doors_an_account_that_is_not_the_owner_is_refused_on_every_owner_only_r
 
     let pairs = owner_only_pairs();
     assert!(pairs.len() >= 78, "only {} pairs walked", pairs.len());
+    // Before any request of the walk: the code's own table holds every pair this walk sends.
+    // Were one missing, the walk would reach its handler as a signed-in account with a home of
+    // its own (see the walk without a sign-in above), so it stops here, having sent nothing.
+    for (method, pattern) in &pairs {
+        let parsed = axum::http::Method::from_bytes(method.as_bytes())?;
+        assert!(
+            open_routes::is_owner_only(&parsed, pattern),
+            "{method} {pattern}: not in the code's owner-only table"
+        );
+    }
     // Byte for byte the shop's answer, on every owner-only route.
     for (method, pattern) in &pairs {
         let response = send(
@@ -1014,6 +1323,135 @@ async fn doors_network_protection_is_the_owners_and_downloads_profiles_lose_thei
     Ok(())
 }
 
+const OPENVPN_IMPORT: &str = "/api/v1/network/protection/import/openvpn";
+
+fn openvpn(purpose: &str, profile_id: &str) -> Value {
+    // A made-up profile for this test; nothing is started from it.
+    json!({
+        "profileId": profile_id,
+        "name": "Doors fixture",
+        "purpose": purpose,
+        "config": "client\ndev tun\nremote 192.0.2.1 1194\nauth-user-pass\n",
+    })
+}
+
+async fn openvpn_profiles(state: &AppState) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM download_network_profiles WHERE kind = 'openvpn_config'",
+    )
+    .fetch_one(&state.db_pool)
+    .await?)
+}
+
+async fn every_secret_row(state: &AppState) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT COUNT(*) FROM secrets")
+        .fetch_one(&state.db_pool)
+        .await?)
+}
+
+#[tokio::test]
+async fn doors_the_openvpn_import_loses_the_downloads_exception_too() -> Result<()> {
+    let (_directory, state, app, database) = durable_server().await?;
+    let (owner_email, owner_token) = sign_up(&app).await?;
+    let (_other_email, other_token) = sign_up(&app).await?;
+    tie_server_to(&database, home_of(&state, &owner_email).await?).await?;
+
+    for purpose in ["downloads", "marketplace_network"] {
+        let refused = send(
+            &app,
+            signed_in(
+                "POST",
+                OPENVPN_IMPORT,
+                &other_token,
+                openvpn(purpose, "doors-other"),
+            )?,
+        )
+        .await?;
+        assert_owner_only(refused, purpose).await?;
+    }
+    assert_eq!(openvpn_profiles(&state).await?, 0);
+
+    // The owner's sign-in in a cookie without the page's CSRF token: refused, nothing stored.
+    let secrets_before = every_secret_row(&state).await?;
+    let without_csrf = send(
+        &app,
+        Request::post(OPENVPN_IMPORT)
+            .header("cookie", format!("elixir_ui_token={owner_token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(openvpn("downloads", "doors-cookie").to_string()))?,
+    )
+    .await?;
+    assert_eq!(without_csrf.status(), StatusCode::FORBIDDEN);
+    assert_ne!(json_of(without_csrf).await?["code"], "owner_only");
+    assert_eq!(openvpn_profiles(&state).await?, 0);
+    assert_eq!(every_secret_row(&state).await?, secrets_before);
+
+    // With its sign-in in the header the owner imports it.
+    let imported = send(
+        &app,
+        signed_in(
+            "POST",
+            OPENVPN_IMPORT,
+            &owner_token,
+            openvpn("downloads", "doors-owner"),
+        )?,
+    )
+    .await?;
+    assert_eq!(imported.status(), StatusCode::OK);
+    assert_eq!(openvpn_profiles(&state).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn doors_the_owner_passes_on_the_stack_setup_retry_and_another_account_does_not()
+-> Result<()> {
+    let (_directory, state, app, database) = durable_server().await?;
+    let (owner_email, owner_token) = sign_up(&app).await?;
+    let (_other_email, other_token) = sign_up(&app).await?;
+    tie_server_to(&database, home_of(&state, &owner_email).await?).await?;
+    let retry = "/api/v1/extension-setup/retry";
+
+    // An empty JSON object, on purpose: it names no add-on, so the handler's own reading of the
+    // body refuses it and nothing runs.
+    let refused = send(&app, signed_in("POST", retry, &other_token, json!({}))?).await?;
+    assert_owner_only(refused, "other").await?;
+    let passed = send(&app, signed_in("POST", retry, &owner_token, json!({}))?).await?;
+    assert_eq!(
+        passed.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "the owner reaches the handler's own check of the body"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn doors_the_start_warns_when_more_than_one_account_and_no_owners_home_is_named()
+-> Result<()> {
+    use elixir_server::http::owner::owner_setup_warning;
+    let (_directory, state, app, database) = durable_server().await?;
+    assert_eq!(owner_setup_warning(&state.db_pool).await?, None, "no account");
+    let (owner_email, _owner_token) = sign_up(&app).await?;
+    assert_eq!(owner_setup_warning(&state.db_pool).await?, None, "one account");
+
+    sign_up(&app).await?;
+    let line = owner_setup_warning(&state.db_pool)
+        .await?
+        .context("two accounts and no stored home: a warning")?;
+    assert!(line.contains("marketplace-owner-setup"), "{line}");
+    for refused in ["add-ons", "network protection", "removals"] {
+        assert!(line.contains(refused), "{line}");
+    }
+    assert!(!line.contains('\u{2014}'), "no em dash");
+
+    tie_server_to(&database, home_of(&state, &owner_email).await?).await?;
+    assert_eq!(
+        owner_setup_warning(&state.db_pool).await?,
+        None,
+        "the owner's home is named"
+    );
+    Ok(())
+}
+
 /// A series with two blocked episodes, as the library's own tests make one.
 async fn blocked_series(state: &AppState) -> Result<Uuid> {
     use elixir_server::{
@@ -1216,6 +1654,134 @@ async fn doors_the_add_on_pages_work_for_the_owner_with_the_cookie_the_start_set
     Ok(())
 }
 
+fn page_cookie(response: &Response<Body>) -> Result<String> {
+    let cookie = response
+        .headers()
+        .get("set-cookie")
+        .context("the start sets the page's cookie")?
+        .to_str()?
+        .split(';')
+        .next()
+        .context("a cookie")?
+        .to_owned();
+    ensure!(cookie.starts_with("elixir_ui_token="), "the page's cookie");
+    Ok(cookie)
+}
+
+fn page_request(uri: &str, cookie: Option<&str>, header: Option<&str>) -> Result<Request<Body>> {
+    let mut request = Request::get(uri);
+    if let Some(cookie) = cookie {
+        request = request.header("cookie", cookie);
+    }
+    if let Some(token) = header {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    Ok(request.body(Body::empty())?)
+}
+
+#[tokio::test]
+async fn doors_a_stale_add_on_page_cookie_does_not_hide_a_fresh_sign_in_in_the_address()
+-> Result<()> {
+    let (state, app) = server().await?;
+    let (email, first_token) = sign_up(&app).await?;
+    let instance_id = add_on_instance(&state).await?;
+    let start = format!("/api/v1/extensions/instances/{instance_id}/ui/start");
+    let page = format!("/api/v1/extensions/instances/{instance_id}/ui");
+
+    // The owner opens the page once; the browser keeps its cookie.
+    let started = send(
+        &app,
+        page_request(&format!("{start}?token={first_token}"), None, None)?,
+    )
+    .await?;
+    assert_eq!(started.status(), StatusCode::OK);
+    let stale_cookie = page_cookie(&started)?;
+
+    // Signing out ends the session the first token and that cookie both carry.
+    let logout = send(
+        &app,
+        Request::post("/api/v1/auth/logout")
+            .header("authorization", format!("Bearer {first_token}"))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))?,
+    )
+    .await?;
+    assert_eq!(logout.status(), StatusCode::OK);
+    let signed_in = sign_in(&app, &email, PASSWORD).await?;
+    assert_eq!(signed_in.status(), StatusCode::OK);
+    let fresh_token = json_of(signed_in).await?["access_token"]
+        .as_str()
+        .context("the sign-in answer has an access token")?
+        .to_owned();
+
+    // A stale cookie and a fresh sign-in in the address: the address wins, and a new cookie
+    // is set that opens the page.
+    let renewed = send(
+        &app,
+        page_request(
+            &format!("{start}?token={fresh_token}"),
+            Some(&stale_cookie),
+            None,
+        )?,
+    )
+    .await?;
+    assert_eq!(renewed.status(), StatusCode::OK, "stale cookie, fresh address");
+    let fresh_cookie = page_cookie(&renewed)?;
+    assert_ne!(fresh_cookie, stale_cookie);
+    let opened = send(&app, page_request(&page, Some(&fresh_cookie), None)?).await?;
+    assert_eq!(opened.status(), StatusCode::TEMPORARY_REDIRECT);
+
+    // A stale sign-in in the address and a good cookie: the cookie is taken.
+    let with_cookie = send(
+        &app,
+        page_request(
+            &format!("{start}?token={first_token}"),
+            Some(&fresh_cookie),
+            None,
+        )?,
+    )
+    .await?;
+    assert_eq!(with_cookie.status(), StatusCode::OK, "stale address, good cookie");
+
+    // Both stale: refused.
+    let both_stale = send(
+        &app,
+        page_request(
+            &format!("{start}?token={first_token}"),
+            Some(&stale_cookie),
+            None,
+        )?,
+    )
+    .await?;
+    assert_eq!(both_stale.status(), StatusCode::UNAUTHORIZED, "both stale");
+
+    // A header, where one is sent, is the only one looked at.
+    let stale_header = send(
+        &app,
+        page_request(
+            &format!("{start}?token={fresh_token}"),
+            Some(&fresh_cookie),
+            Some(&first_token),
+        )?,
+    )
+    .await?;
+    assert_eq!(
+        stale_header.status(),
+        StatusCode::UNAUTHORIZED,
+        "a stale header with a good address and cookie"
+    );
+
+    // On any other route a sign-in in the address still counts as none.
+    for uri in [
+        format!("{page}?token={fresh_token}"),
+        format!("/api/v1/me/servers?token={fresh_token}"),
+    ] {
+        let refused = send(&app, page_request(&uri, Some(&stale_cookie), None)?).await?;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{uri}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn doors_a_member_who_is_not_the_owner_and_a_managed_profile_are_refused() -> Result<()> {
     let (state, app) = server().await?;
@@ -1286,14 +1852,115 @@ async fn doors_the_router_is_asked_only_if_the_owner_says_so() -> Result<()> {
     let turned_on: NetworkConfig = serde_json::from_value(json!({"wan_enabled": true}))?;
     assert!(turned_on.wan_enabled);
 
-    // With the default, the task that asks the router is not started. Nothing is awaited after
-    // the call, so even a task that was started could not run before the count is read.
+    // The two registration tasks start whatever the setting: the server keeps its own row
+    // fresh. With the setting off they ask no router (one `if` in src/network/wan.rs, shown by
+    // reading). Nothing is awaited after the call, so neither task runs in this test.
     let (state, _app) = server().await?;
     assert!(!state.settings.network.wan_enabled);
     let metrics = tokio::runtime::Handle::current().metrics();
     let before = metrics.num_alive_tasks();
     elixir_server::network::wan::start_wan_tasks(state);
-    assert_eq!(metrics.num_alive_tasks(), before);
+    assert_eq!(metrics.num_alive_tasks(), before + 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn doors_with_the_router_not_asked_the_server_records_its_home_address_and_no_outside_one()
+-> Result<()> {
+    let (state, app) = server().await?;
+    // Never with the setting on: that would ask this computer's router.
+    assert!(!state.settings.network.wan_enabled);
+    let (email, _token) = sign_up(&app).await?;
+    let user_id = user_id_of(&state, &email).await?;
+    let server_id = elixir_server::network::registry::ensure_server_instance(
+        &state.db_pool,
+        &state.settings,
+        user_id,
+    )
+    .await?;
+    // A row from an earlier start, when the router was asked.
+    let old_lan = "192.0.2.10:44399";
+    elixir_server::http::handlers::control::register_server(
+        &state.db_pool,
+        user_id,
+        RegisterServerRequest {
+            server_id: Some(server_id.to_string()),
+            device_name: "Doors old name".to_owned(),
+            lan_addresses: vec![old_lan.to_owned()],
+            wan_direct_endpoint: Some("198.51.100.7:44399".to_owned()),
+            overlay_endpoint: None,
+        },
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+
+    elixir_server::network::wan::attempt_wan_registration(&state).await?;
+
+    let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT device_name, lan_addresses, wan_direct_endpoint, status FROM server_registry
+         WHERE user_id = $1 AND server_id = $2",
+    )
+    .bind(user_id.to_string())
+    .bind(server_id.to_string())
+    .fetch_all(&state.db_pool)
+    .await?;
+    assert_eq!(rows.len(), 1);
+    let (device_name, lan_addresses, wan, status) = &rows[0];
+    assert_eq!(device_name, &state.settings.network.mdns_name);
+    let lan: Vec<String> = serde_json::from_str(lan_addresses)?;
+    assert_eq!(lan.len(), 1, "{lan:?}");
+    assert_ne!(lan[0], old_lan);
+    assert!(
+        lan[0].ends_with(&format!(":{}", state.settings.server.port)),
+        "{lan:?}"
+    );
+    assert_eq!(wan, &None, "the outside address stored earlier is cleared");
+    assert_eq!(status, "online");
+    Ok(())
+}
+
+/// Set in the child process that `doors_the_servers_own_loading_leaves_the_router_unasked`
+/// starts; this test then loads the settings there and says what it found.
+const SETTINGS_CHILD: &str = "DOORS_SETTINGS_LOAD_CHILD";
+
+#[test]
+fn doors_child_settings_load_in_an_empty_configuration_folder() -> Result<()> {
+    if std::env::var_os(SETTINGS_CHILD).is_none() {
+        // In the suite itself: nothing to do. The work is done in the child process.
+        return Ok(());
+    }
+    let settings = Settings::load()?;
+    println!("doors wan_enabled={}", settings.network.wan_enabled);
+    Ok(())
+}
+
+#[test]
+fn doors_the_servers_own_loading_leaves_the_router_unasked() -> Result<()> {
+    // As tests/password_reset_cli.rs does: a child process with the environment cleared and an
+    // empty temporary folder as its configuration folder, so no real configuration is read.
+    let folder = tempfile::tempdir()?;
+    let config = folder.path().join("config");
+    std::fs::create_dir_all(&config)?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .env_clear()
+        .current_dir(folder.path())
+        .env("ELIXIR_CONFIG_DIR", &config)
+        .env(SETTINGS_CHILD, "1")
+        .args([
+            "--exact",
+            "doors_child_settings_load_in_an_empty_configuration_folder",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("doors wan_enabled=false"), "{stdout}");
+    assert_eq!(std::fs::read_dir(&config)?.count(), 0, "nothing written there");
     Ok(())
 }
 
@@ -1505,8 +2172,33 @@ async fn doors_tries_each_wait_after_the_last_doubles_up_to_fifteen_minutes() ->
             wrong_sign_ins(&app, &email, 1).await?;
         }
     }
-    // After the longest wait, with no failure for 15 minutes, the count is forgotten.
-    wrong_sign_ins(&app, &email, 4).await?;
+    // The longest wait is over, but the count is kept: one more wrong password starts another
+    // 15-minute wait, so someone who keeps guessing stays at one try per quarter of an hour.
+    wrong_sign_ins(&app, &email, 1).await?;
+    assert_wait(
+        sign_in(&app, &email, PASSWORD).await?,
+        900,
+        "another longest wait",
+    )
+    .await?;
+    // That wait over and a second short of a quarter of an hour of quiet: still kept.
+    move_clock(&state, 900 + 899);
+    wrong_sign_ins(&app, &email, 1).await?;
+    assert_wait(
+        sign_in(&app, &email, PASSWORD).await?,
+        900,
+        "a second short of the quiet quarter hour",
+    )
+    .await?;
+    // That wait over and a quarter of an hour of quiet: the count starts from nothing.
+    move_clock(&state, 900 + 900);
+    wrong_sign_ins(&app, &email, 5).await?;
+    assert_wait(
+        sign_in(&app, &email, WRONG_PASSWORD).await?,
+        30,
+        "a first wait again",
+    )
+    .await?;
     Ok(())
 }
 

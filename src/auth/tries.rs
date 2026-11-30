@@ -17,8 +17,10 @@ use sha2::{Digest, Sha256};
 pub(crate) const FAILURES_BEFORE_WAIT: u32 = 5;
 pub(crate) const FIRST_WAIT: Duration = Duration::from_secs(30);
 pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
-/// An entry whose wait is over and that has had no failure for this long is
-/// forgotten.
+/// An entry is forgotten this long after its wait is over (or after its last
+/// failure, where no wait has started), with no failure since. Someone who
+/// keeps guessing stays at one try per longest wait; a person left alone
+/// starts from nothing a quarter of an hour after the wait ended.
 pub(crate) const LAPSE_AFTER: Duration = Duration::from_secs(15 * 60);
 /// The most emails the sign-in table keeps.
 pub(crate) const MAX_EMAILS: usize = 10_000;
@@ -41,7 +43,8 @@ impl TryCount {
     }
 
     fn lapsed(&self, now: Duration) -> bool {
-        now >= self.wait_until && now.saturating_sub(self.last_failure) >= LAPSE_AFTER
+        // The quiet is counted from the later of the wait's end and the last failure.
+        now.saturating_sub(self.wait_until.max(self.last_failure)) >= LAPSE_AFTER
     }
 
     fn record_failure(&mut self, now: Duration) {
@@ -197,5 +200,151 @@ impl TryLimiter {
 
     pub(crate) fn setup_code_succeeded(&self) {
         *lock(&self.setup_codes) = TryCount::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    /// A count driven up to its longest wait, and the moment that wait is over.
+    fn at_the_longest_wait() -> (TryCount, Duration) {
+        let mut count = TryCount::default();
+        let mut now = Duration::ZERO;
+        for _ in 0..FAILURES_BEFORE_WAIT {
+            assert_eq!(count.admit(now), Ok(()));
+        }
+        let mut wait = FIRST_WAIT;
+        while wait < LONGEST_WAIT {
+            now += wait;
+            assert_eq!(count.admit(now), Ok(()));
+            wait = (wait * 2).min(LONGEST_WAIT);
+            assert_eq!(count.admit(now), Err(wait));
+        }
+        (count, now + LONGEST_WAIT)
+    }
+
+    #[test]
+    fn tries_five_failures_start_a_wait_and_each_wait_after_doubles_to_fifteen_minutes() {
+        let mut count = TryCount::default();
+        let mut now = secs(1000);
+        for _ in 0..FAILURES_BEFORE_WAIT {
+            assert_eq!(count.admit(now), Ok(()));
+        }
+        assert_eq!(count.admit(now), Err(FIRST_WAIT));
+        let mut wait = FIRST_WAIT;
+        for next in [60, 120, 240, 480, 900, 900, 900] {
+            now += wait;
+            assert_eq!(count.admit(now - secs(1)), Err(secs(1)), "a second before the end");
+            assert_eq!(count.admit(now), Ok(()), "the wait is over");
+            wait = secs(next);
+            assert_eq!(count.admit(now), Err(wait), "the next wait");
+        }
+    }
+
+    #[test]
+    fn tries_a_count_lapses_a_quarter_of_an_hour_after_its_wait_is_over_and_not_before() {
+        let (count, wait_over) = at_the_longest_wait();
+        assert!(!count.lapsed(wait_over));
+        assert!(!count.lapsed(wait_over + LAPSE_AFTER - secs(1)));
+        assert!(count.lapsed(wait_over + LAPSE_AFTER));
+
+        // Guessing on as the wait ends: one try, then another longest wait.
+        let mut guessing = count.clone();
+        assert_eq!(guessing.admit(wait_over), Ok(()));
+        assert_eq!(guessing.admit(wait_over), Err(LONGEST_WAIT));
+
+        // A second short of a quiet quarter of an hour: still kept.
+        let mut almost = count.clone();
+        let then = wait_over + LAPSE_AFTER - secs(1);
+        assert_eq!(almost.admit(then), Ok(()));
+        assert_eq!(almost.admit(then), Err(LONGEST_WAIT));
+
+        // A quiet quarter of an hour after the wait: from nothing, five tries again.
+        let mut rested = count.clone();
+        let then = wait_over + LAPSE_AFTER;
+        for _ in 0..FAILURES_BEFORE_WAIT {
+            assert_eq!(rested.admit(then), Ok(()));
+        }
+        assert_eq!(rested.admit(then), Err(FIRST_WAIT));
+
+        // A count that never waited lapses a quarter of an hour after its last failure.
+        let mut few = TryCount::default();
+        let start = secs(100);
+        for _ in 1..FAILURES_BEFORE_WAIT {
+            assert_eq!(few.admit(start), Ok(()));
+        }
+        assert!(!few.lapsed(start + LAPSE_AFTER - secs(1)));
+        assert!(few.lapsed(start + LAPSE_AFTER));
+        let mut kept = few.clone();
+        let then = start + LAPSE_AFTER - secs(1);
+        assert_eq!(kept.admit(then), Ok(()), "the fifth failure");
+        assert_eq!(kept.admit(then), Err(FIRST_WAIT));
+    }
+
+    #[test]
+    fn tries_a_full_table_keeps_waiting_entries_drops_lapsed_ones_first_and_shares_one_count() {
+        let limiter = TryLimiter::new();
+        limiter.move_clock(Duration::ZERO);
+        let table_len = || lock(&limiter.sign_in).by_email.len();
+        let in_table = |email: &str| {
+            lock(&limiter.sign_in)
+                .by_email
+                .contains_key(&email_key(email))
+        };
+
+        let waiting = "waiting@example.test";
+        for _ in 0..FAILURES_BEFORE_WAIT {
+            assert_eq!(limiter.admit_sign_in(waiting), Ok(()));
+        }
+        assert_eq!(limiter.admit_sign_in(waiting), Err(WaitFirst(FIRST_WAIT)));
+        for n in 1..MAX_EMAILS {
+            assert_eq!(
+                limiter.admit_sign_in(&format!("filler-{n}@example.test")),
+                Ok(())
+            );
+        }
+        assert_eq!(table_len(), MAX_EMAILS);
+
+        // Full, and nothing has lapsed: nothing is thrown out, and every email not in the table
+        // shares one count.
+        for _ in 0..FAILURES_BEFORE_WAIT {
+            assert_eq!(limiter.admit_sign_in("stranger-a@example.test"), Ok(()));
+        }
+        assert_eq!(
+            limiter.admit_sign_in("stranger-b@example.test"),
+            Err(WaitFirst(FIRST_WAIT))
+        );
+        assert_eq!(table_len(), MAX_EMAILS);
+        assert!(in_table(waiting));
+        assert!(!in_table("stranger-a@example.test"));
+        // A right password for one of them does not clear the shared count.
+        limiter.sign_in_succeeded("stranger-a@example.test");
+        assert_eq!(
+            limiter.admit_sign_in("stranger-b@example.test"),
+            Err(WaitFirst(FIRST_WAIT))
+        );
+        // An email in the table keeps its own count.
+        assert_eq!(limiter.admit_sign_in("filler-1@example.test"), Ok(()));
+
+        // The waiting email guesses on: its wait reaches 480 seconds, from 450 to 930.
+        for wait in [30, 60, 120, 240] {
+            limiter.move_clock(secs(wait));
+            assert_eq!(limiter.admit_sign_in(waiting), Ok(()));
+        }
+        assert_eq!(limiter.admit_sign_in(waiting), Err(WaitFirst(secs(480))));
+
+        // At 900 the fillers have lapsed; the waiting email has not. A new email finds the table
+        // full: the lapsed entries go first, and the waiting one stays with its wait.
+        limiter.move_clock(secs(450));
+        assert_eq!(limiter.admit_sign_in("late@example.test"), Ok(()));
+        assert_eq!(table_len(), 2);
+        assert!(in_table(waiting));
+        assert!(in_table("late@example.test"));
+        assert_eq!(limiter.admit_sign_in(waiting), Err(WaitFirst(secs(30))));
     }
 }

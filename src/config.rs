@@ -561,7 +561,12 @@ pub struct AuthConfig {
 
 /// `first_account` (the default): the first account needs the set-up code the
 /// server prints at its start, and sign-up is closed once an account exists.
-/// `open`: anyone who reaches the server may make any number of accounts.
+/// `open`: anyone who reaches the server may make any number of accounts, and
+/// each such account owns a home of its own. Until the add-on shop is tied to
+/// the owner's home (by saving the add-on set-up once, or with the
+/// `marketplace-owner-setup` command), the first such account shuts everyone,
+/// the owner too, out of the owner-only actions: add-ons, the downloads'
+/// network protection and removals from the library.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignupMode {

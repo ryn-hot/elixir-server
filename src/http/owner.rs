@@ -36,6 +36,29 @@ fn owner_only() -> ApiError {
     )
 }
 
+/// The line the server writes at its start where it applies. It holds no secret.
+pub const OWNER_SETUP_WARNING: &str = "This server has more than one account and the add-on shop does not know the owner's home yet, so add-ons, the downloads' network protection and removals from the library are refused for everyone, or will be as soon as a second account signs in. Name the owner's home once with the marketplace-owner-setup command on this computer.";
+
+/// Whether the start's warning applies: more than one account, and no home stored for the
+/// add-on shop. Then every owner-only route answers the shop's 409 to everyone, the owner too,
+/// or will as soon as a second account has a home. Gives the line to write, or `None`.
+pub async fn owner_setup_warning(pool: &sqlx::AnyPool) -> anyhow::Result<Option<&'static str>> {
+    let accounts: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS BIGINT) FROM users")
+        .fetch_one(pool)
+        .await?;
+    if accounts <= 1 {
+        return Ok(None);
+    }
+    let stored: Option<Option<String>> =
+        sqlx::query_scalar("SELECT home_id FROM marketplace_preferences WHERE singleton=1")
+            .fetch_optional(pool)
+            .await?;
+    Ok(match stored {
+        Some(Some(_)) => None,
+        _ => Some(OWNER_SETUP_WARNING),
+    })
+}
+
 /// Refuses with 403 `owner_only`, or with the shop's 409 where the server's owner cannot be told
 /// yet. Never 401: the caller is signed in.
 pub(crate) async fn require_server_owner(

@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use elixir_server::{
     auth::{
         AuthService, password_reset::issue_password_reset_code,
-        signing_key::resolve_signing_key,
+        signing_key::read_existing_signing_key,
     },
     config::Settings,
     marketplace::preferences::local_setup::connect_existing,
@@ -17,6 +17,9 @@ const USAGE: &str = "usage: password-reset --email EMAIL\n\
 Makes a password reset code for the account with that email and prints it here.\n\
 Run it on the server's computer, from the folder you start the server from and\n\
 with the same settings, so that it uses the server's database and signing key.\n\
+It only reads the signing key and never makes one. No signing key found?\n\
+Start the server once, or run this command from the server's folder with the\n\
+server's settings.\n\
 The code works once, for 15 minutes. Making a new code ends the earlier ones.";
 
 fn arguments(values: impl Iterator<Item = OsString>) -> Result<Option<String>> {
@@ -80,7 +83,8 @@ async fn run() -> Result<()> {
     .context("the server's database did not answer in time")?
     .context("the server's database could not be opened")?;
     let issued = async {
-        resolve_signing_key(&mut settings).context("the server's signing key could not be read")?;
+        // Read only, never made; its refusal says where it looked, in plain words.
+        read_existing_signing_key(&mut settings)?;
         let auth = AuthService::new(settings.auth.clone())
             .context("the server's signing key could not be used")?;
         timeout(

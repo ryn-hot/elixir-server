@@ -135,14 +135,35 @@ impl CurrentPrincipal {
     /// The principal the sign-in layer loaded for this request, or, where none was loaded, the
     /// same strict check: the token, then its session, the membership and the profile in the
     /// database. A token whose session was ended, or never existed, is refused with 401.
+    ///
+    /// Each candidate sign-in is put through the whole check in turn (see
+    /// [`token_candidates`]); the first that passes is the principal, and where none passes the
+    /// first refusal is the answer.
     pub(crate) async fn load_strict(parts: &Parts, state: &AppState) -> Result<Self, ApiError> {
         if let Some(principal) = parts.extensions.get::<CurrentPrincipal>() {
             return Ok(principal.clone());
         }
-        let (token, transport) = extract_token_with_transport(parts)?;
+        let mut first_refusal = None;
+        for (token, transport) in token_candidates(parts)? {
+            match Self::load_strict_token(&token, transport, state).await {
+                Ok(principal) => return Ok(principal),
+                Err(refusal) => {
+                    first_refusal.get_or_insert(refusal);
+                }
+            }
+        }
+        Err(first_refusal
+            .unwrap_or_else(|| ApiError::unauthorized("missing authorization token")))
+    }
+
+    async fn load_strict_token(
+        token: &str,
+        transport: AccountAuthTransport,
+        state: &AppState,
+    ) -> Result<Self, ApiError> {
         let claims = state
             .auth_service
-            .verify_access_claims(&token)
+            .verify_access_claims(token)
             .map_err(|_| ApiError::unauthorized("invalid or expired token"))?;
         let authorization = AuthorizationRepository::new(&state.db_pool);
         for _ in 0..3 {
@@ -193,23 +214,31 @@ const fn home_role_rank(role: HomeRole) -> u8 {
     }
 }
 
-fn extract_token_with_transport(parts: &Parts) -> Result<(String, AccountAuthTransport), ApiError> {
+/// The sign-ins a request carries, in the order they are tried.
+/// - A header, where one is sent, is the only candidate, on every route.
+/// - On the add-on page's start: the sign-in in the address, then the cookie. The app puts a
+///   fresh sign-in in the address each time it opens the page, while the browser may still
+///   send a cookie from an earlier session; the stale cookie must not hide the fresh sign-in.
+/// - Everywhere else: the cookie. A sign-in written in the address counts as none there.
+fn token_candidates(parts: &Parts) -> Result<Vec<(String, AccountAuthTransport)>, ApiError> {
     if let Some(tok) = bearer_from_headers(&parts.headers) {
-        return Ok((tok, AccountAuthTransport::Bearer));
+        return Ok(vec![(tok, AccountAuthTransport::Bearer)]);
     }
 
-    if let Some(tok) = token_from_cookies(&parts.headers) {
-        return Ok((tok, AccountAuthTransport::Cookie));
-    }
-
-    // A sign-in written in the address is taken on one route only; elsewhere it counts as none.
+    let mut candidates = Vec::new();
     if address_token_allowed(parts) {
         if let Some(tok) = token_from_query(parts.uri.query()) {
-            return Ok((tok, AccountAuthTransport::Query));
+            candidates.push((tok, AccountAuthTransport::Query));
         }
     }
+    if let Some(tok) = token_from_cookies(&parts.headers) {
+        candidates.push((tok, AccountAuthTransport::Cookie));
+    }
 
-    Err(ApiError::unauthorized("missing authorization token"))
+    if candidates.is_empty() {
+        return Err(ApiError::unauthorized("missing authorization token"));
+    }
+    Ok(candidates)
 }
 
 fn address_token_allowed(parts: &Parts) -> bool {
@@ -275,10 +304,11 @@ mod tests {
             .unwrap();
         let (parts, _) = request.into_parts();
 
-        let (token, transport) =
-            extract_token_with_transport(&parts).expect("should take the bearer token");
-        assert_eq!(token, "header-token");
-        assert_eq!(transport, AccountAuthTransport::Bearer);
+        let candidates = token_candidates(&parts).expect("should take the bearer token");
+        assert_eq!(
+            candidates,
+            vec![("header-token".to_string(), AccountAuthTransport::Bearer)]
+        );
     }
 
     #[test]
@@ -289,10 +319,11 @@ mod tests {
             .unwrap();
         let (parts, _) = request.into_parts();
 
-        let (token, transport) =
-            extract_token_with_transport(&parts).expect("should take the cookie token");
-        assert_eq!(token, "cookie-token");
-        assert_eq!(transport, AccountAuthTransport::Cookie);
+        let candidates = token_candidates(&parts).expect("should take the cookie token");
+        assert_eq!(
+            candidates,
+            vec![("cookie-token".to_string(), AccountAuthTransport::Cookie)]
+        );
     }
 
     #[test]
@@ -303,8 +334,8 @@ mod tests {
             .unwrap();
         let (parts, _) = request.into_parts();
 
-        let refused = extract_token_with_transport(&parts)
-            .expect_err("an address token must not be taken here");
+        let refused =
+            token_candidates(&parts).expect_err("an address token must not be taken here");
         assert_eq!(
             refused.into_response().status(),
             axum::http::StatusCode::UNAUTHORIZED

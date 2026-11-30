@@ -102,9 +102,15 @@ async fn main() -> anyhow::Result<()> {
         .run_migrations()
         .await
         .context("database migrations failed")?;
+    match elixir_server::http::owner::owner_setup_warning(&database.pool).await {
+        Ok(Some(line)) => tracing::warn!("{line}"),
+        Ok(None) => {}
+        Err(err) => tracing::warn!("could not check whether the add-on shop knows its owner: {err}"),
+    }
 
     // The key set in the configuration, or the server's own key file; never
-    // a text from the source. The password-reset command resolves it alike.
+    // a text from the source. Only this start makes the key file; the
+    // password-reset command reads the same key and never makes one.
     elixir_server::auth::signing_key::resolve_signing_key(&mut settings)
         .context("failed to prepare the sign-in signing key")?;
     let auth_service =

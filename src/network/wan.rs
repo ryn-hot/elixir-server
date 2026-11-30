@@ -8,11 +8,11 @@ use crate::{
     state::AppState,
 };
 
+/// Starts the server's own registration, at once and every 15 minutes, whatever
+/// `network.wan_enabled` says: the server keeps its own row fresh. Only the
+/// steps that ask the router and look up the public address hang on the setting
+/// (see [`attempt_wan_registration`]).
 pub fn start_wan_tasks(state: AppState) {
-    if !state.settings.network.wan_enabled {
-        return;
-    }
-
     // Initial attempt
     let init_state = state.clone();
     tokio::spawn(async move {
@@ -41,40 +41,19 @@ pub fn start_wan_tasks(state: AppState) {
     });
 }
 
-async fn attempt_wan_registration(state: &AppState) -> anyhow::Result<()> {
+/// Writes this server's own row: its name, its home-network address and, only
+/// when `network.wan_enabled` is on, the outside address the router or a public
+/// lookup gives. With the setting off it asks no router and looks up nothing,
+/// and the row gets no outside address (one stored earlier is cleared).
+pub async fn attempt_wan_registration(state: &AppState) -> anyhow::Result<()> {
     let port = state.settings.server.port;
 
-    // Try UPnP/NAT-PMP to open a port and learn external IP; fall back to HTTP public IP.
-    let upnp_ip = try_upnp_map(port).await.unwrap_or_else(|e| {
-        WAN_EVENTS.with_label_values(&["upnp", "error"]).inc();
-        tracing::warn!("WAN: UPnP mapping failed: {e}");
+    // The one place the setting decides: off, no router is asked and no public address looked up.
+    let wan_endpoint = if state.settings.network.wan_enabled {
+        outside_endpoint(port).await
+    } else {
         None
-    });
-    if upnp_ip.is_some() {
-        WAN_EVENTS.with_label_values(&["upnp", "ok"]).inc();
-    }
-
-    let natpmp_ip = try_natpmp_map(port).await.unwrap_or_else(|e| {
-        WAN_EVENTS.with_label_values(&["natpmp", "error"]).inc();
-        tracing::warn!("WAN: NAT-PMP mapping failed: {e}");
-        None
-    });
-    if natpmp_ip.is_some() {
-        WAN_EVENTS.with_label_values(&["natpmp", "ok"]).inc();
-    }
-
-    let public_ip = upnp_ip
-        .or(natpmp_ip)
-        .or(fetch_public_ip().await.unwrap_or_else(|e| {
-            WAN_EVENTS.with_label_values(&["public_ip", "error"]).inc();
-            tracing::warn!("WAN: public IP fetch failed: {e}");
-            None
-        }));
-
-    let wan_endpoint = public_ip.map(|ip| format!("{ip}:{port}"));
-    if wan_endpoint.is_none() {
-        tracing::info!("WAN: no public IP discovered; registering without wan_direct_endpoint");
-    }
+    };
 
     // Choose a LAN address to advertise.
     let host = best_lan_ipv4().unwrap_or_else(|| {
@@ -118,6 +97,43 @@ async fn attempt_wan_registration(state: &AppState) -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+/// Asks the router (UPnP, then NAT-PMP) to open the port and say the outside
+/// address, falling back to a public lookup. Called only with the setting on.
+async fn outside_endpoint(port: u16) -> Option<String> {
+    // Try UPnP/NAT-PMP to open a port and learn external IP; fall back to HTTP public IP.
+    let upnp_ip = try_upnp_map(port).await.unwrap_or_else(|e| {
+        WAN_EVENTS.with_label_values(&["upnp", "error"]).inc();
+        tracing::warn!("WAN: UPnP mapping failed: {e}");
+        None
+    });
+    if upnp_ip.is_some() {
+        WAN_EVENTS.with_label_values(&["upnp", "ok"]).inc();
+    }
+
+    let natpmp_ip = try_natpmp_map(port).await.unwrap_or_else(|e| {
+        WAN_EVENTS.with_label_values(&["natpmp", "error"]).inc();
+        tracing::warn!("WAN: NAT-PMP mapping failed: {e}");
+        None
+    });
+    if natpmp_ip.is_some() {
+        WAN_EVENTS.with_label_values(&["natpmp", "ok"]).inc();
+    }
+
+    let public_ip = upnp_ip
+        .or(natpmp_ip)
+        .or(fetch_public_ip().await.unwrap_or_else(|e| {
+            WAN_EVENTS.with_label_values(&["public_ip", "error"]).inc();
+            tracing::warn!("WAN: public IP fetch failed: {e}");
+            None
+        }));
+
+    let wan_endpoint = public_ip.map(|ip| format!("{ip}:{port}"));
+    if wan_endpoint.is_none() {
+        tracing::info!("WAN: no public IP discovered; registering without wan_direct_endpoint");
+    }
+    wan_endpoint
 }
 
 async fn try_upnp_map(port: u16) -> anyhow::Result<Option<String>> {

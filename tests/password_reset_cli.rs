@@ -224,6 +224,66 @@ async fn password_reset_cli_prints_a_code_that_completes_a_reset_through_the_rou
 }
 
 #[tokio::test]
+async fn password_reset_cli_only_reads_the_signing_key_and_never_makes_one() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let key_file = signing_key_path(&fixture.storage_root);
+
+    // An empty temporary folder, no key configured: refused, and no key file made.
+    let empty = fixture
+        .command(&["--email", "cli-keyless@example.test"])
+        .await?;
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(empty.stdout.is_empty());
+    assert!(!key_file.exists());
+
+    // The server's database is there with the account, but the server signs with a key set in
+    // its own configuration, which the command is not given: there is no key file to read.
+    let mut settings = fixture.server_settings();
+    settings.auth.access_token_secret = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let (state, app) = server(settings).await?;
+    let (status, created) = post(
+        &app,
+        "/api/v1/auth/signup",
+        json!({"email": "cli-keyless@example.test", "password": "old-cli-password"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{created}");
+
+    let refused = fixture
+        .command(&["--email", "cli-keyless@example.test"])
+        .await?;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    let stderr = String::from_utf8(refused.stderr)?;
+    assert!(
+        stderr.contains(&format!(
+            "No signing key was found at {}. Start the server once, or run this command from the server's folder with the server's settings.",
+            key_file.display()
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains('\u{2014}'), "no em dash");
+    assert!(!key_file.exists(), "the command made no key file");
+    let rows: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS BIGINT) FROM password_resets")
+        .fetch_one(&state.db_pool)
+        .await?;
+    assert_eq!(rows, 0);
+
+    // Its help says so, and where to run it from.
+    let help = fixture.command(&["--help"]).await?;
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout)?;
+    assert!(help.contains("never makes one"), "{help}");
+    assert!(help.contains("Start the server once"), "{help}");
+    assert!(help.contains("from the folder you start the server from"), "{help}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn password_reset_cli_unknown_email_makes_nothing_and_help_needs_no_database() -> Result<()> {
     // Outside the unit tests nothing signs with a default key.
     assert!(AuthConfig::default().access_token_secret.is_empty());
