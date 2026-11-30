@@ -743,10 +743,10 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::live::router())
         // After the last merge and before the state: every route the router has, whoever adds
         // one later, asks for a sign-in the database still knows, except the routes written in
-        // open_routes::OPEN_ROUTES.
+        // open_routes::OPEN_ROUTES (and a browser's question on open_routes::OTHER_SITES_ROUTE).
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            open_routes::require_sign_in,
+            open_routes::sign_in_layer,
         ))
         .with_state(state)
 }

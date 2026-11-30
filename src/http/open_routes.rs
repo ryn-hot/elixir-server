@@ -1,16 +1,16 @@
-//! The one place that says which routes answer without a sign-in.
+//! The one place that says which routes answer without a sign-in, and which answers other sites.
 //!
-//! `require_sign_in` is put on every route of the router (see `router` in this module's parent).
+//! `require_sign_in` runs for every route of the router (`sign_in_layer`, at the end, calls it).
 //! It decides by the pattern of the route that matched and the method, never by the text of the
 //! address, so this list and the router cannot disagree. A pair that is not written here needs a
 //! sign-in that the database still knows: the token, then its session, the membership and the
 //! profile. A method that is not written here for an open pattern is not open, but for HEAD, which
-//! goes with GET: the router answers it from the GET handler without the body, so it says no more
-//! than GET does, and a monitor that asks `HEAD /health` is answered as before.
+//! goes with GET (answered from the GET handler without the body, so a monitor's `HEAD /health`
+//! works as before), and for a browser's question on `OTHER_SITES_ROUTE`, answered at the end.
 
 use axum::{
     extract::{MatchedPath, Request, State},
-    http::{HeaderValue, Method, header},
+    http::{HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -25,7 +25,7 @@ pub struct OpenRoute {
     pub reason: &'static str,
 }
 
-/// Every route that answers without a sign-in. Nothing else does.
+/// Every route whose handler answers without a sign-in. No other handler does.
 pub const OPEN_ROUTES: &[OpenRoute] = &[
     OpenRoute {
         method: "GET",
@@ -191,7 +191,7 @@ pub fn takes_address_token(method: &Method, pattern: &str) -> bool {
     ADDRESS_TOKEN_ROUTE.0 == method.as_str() && ADDRESS_TOKEN_ROUTE.1 == pattern
 }
 
-/// Put on every route with `route_layer`. It runs before the route's own extractors and before
+/// Run for every route by `sign_in_layer`. It runs before the route's own extractors and before
 /// any body is read; the principal it loads is handed on in the request's extensions, where
 /// `CurrentUser` and `CurrentPrincipal` take it.
 pub(crate) async fn require_sign_in(
@@ -252,5 +252,72 @@ fn not_kept(mut response: Response) -> Response {
         .headers_mut()
         .entry(header::PRAGMA)
         .or_insert(HeaderValue::from_static("no-cache"));
+    response
+}
+
+/// The one route a page of another site may call from a browser: the callback of an add-on's
+/// account set-up. The account service's own page posts the person's account values to it, and
+/// a browser lets a page of another site do that, and read whether it worked, only when the
+/// server says so. The one-time code in the address stays the only proof. Nothing of this
+/// server's goes with such a call: the answer names every site (`*`), and by the browsers' rule
+/// such an answer is never given to a call that carries a cookie; and the browser's question is
+/// answered with `content-type` as the only header the call may name, so not `Authorization`.
+/// The pattern must not get an OPTIONS handler of its own: the question is answered before it.
+pub const OTHER_SITES_ROUTE: (&str, &str) =
+    ("POST", "/api/v1/extensions/account-setup/complete/:token");
+
+/// The one request header such a call may name: it posts JSON.
+const OTHER_SITES_HEADERS: &str = "content-type";
+
+pub fn answers_other_sites(method: &Method, pattern: &str) -> bool {
+    OTHER_SITES_ROUTE.0 == method.as_str() && OTHER_SITES_ROUTE.1 == pattern
+}
+
+/// The question a browser asks before such a call (a CORS preflight): OPTIONS on the same
+/// pattern, naming the method it means to send.
+fn asks_for_other_sites(request: &Request, pattern: &str) -> bool {
+    request.method() == Method::OPTIONS
+        && OTHER_SITES_ROUTE.1 == pattern
+        && request
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+}
+
+/// Put on every route with `route_layer` (see `router` in this module's parent). It is
+/// `require_sign_in` for every request, with two additions for [`OTHER_SITES_ROUTE`] alone: the
+/// browser's question before a call from another site's page is answered here, without a
+/// sign-in and without any handler; and whatever that route then answers, a success or a
+/// refusal, says that a page of another site may read it. No other route's answer carries such
+/// a header. (An address that matches no route is answered by the router itself, before this
+/// runs, and so without the header.)
+pub async fn sign_in_layer(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let pattern = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|matched| matched.as_str().to_owned())
+        .unwrap_or_default();
+    if asks_for_other_sites(&request, &pattern) {
+        return (
+            StatusCode::NO_CONTENT,
+            [
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+                (header::ACCESS_CONTROL_ALLOW_METHODS, OTHER_SITES_ROUTE.0),
+                (header::ACCESS_CONTROL_ALLOW_HEADERS, OTHER_SITES_HEADERS),
+            ],
+        )
+            .into_response();
+    }
+    let other_sites = answers_other_sites(request.method(), &pattern);
+    let mut response = require_sign_in(State(state), request, next).await;
+    if other_sites {
+        response.headers_mut().insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
     response
 }

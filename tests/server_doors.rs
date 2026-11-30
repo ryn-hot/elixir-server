@@ -328,8 +328,18 @@ async fn doors_every_route_of_the_router_refuses_a_request_without_a_sign_in_but
             .method(method)
             .uri(concrete(pattern))
             .header("content-type", "application/json")
+            .header("origin", "https://elsewhere.example")
             .body(Body::from("{}"))?;
-        let status = send(&app, request).await?.status();
+        let response = send(&app, request).await?;
+        let status = response.status();
+        // No answer says that a page of another site may read it, but the set-up callback's.
+        assert_eq!(
+            response
+                .headers()
+                .contains_key("access-control-allow-origin"),
+            (method, pattern) == open_routes::OTHER_SITES_ROUTE,
+            "{method} {pattern}: the header for other sites"
+        );
         if SPEC_OPEN.contains(&(method, pattern)) {
             assert_ne!(
                 status,
@@ -370,7 +380,13 @@ fn layer_structure_faults(http_mod: &str, main_rs: &str) -> Vec<String> {
                 let after = &body[at..];
                 match call_arguments(after, ".route_layer(") {
                     None => faults.push("the route_layer call does not end".to_owned()),
-                    Some((_, rest)) => {
+                    Some((layer, rest)) => {
+                        let layer: String = layer.split_whitespace().collect();
+                        if layer
+                            != "axum::middleware::from_fn_with_state(state.clone(),open_routes::sign_in_layer,)"
+                        {
+                            faults.push(format!("the layer in router() is {layer}"));
+                        }
                         let rest: String = rest.split_whitespace().collect();
                         if rest != ".with_state(state)" {
                             faults.push(format!("after the layer in router(): {rest}"));
@@ -511,7 +527,11 @@ fn doors_the_sign_in_layer_is_last_and_covers_every_router_the_walk_reads() {
         ".merge(crate::live::router())\n        .fallback(handlers::health::healthcheck)",
         1,
     );
+    let the_layer = "open_routes::sign_in_layer,";
+    assert!(http.contains(the_layer));
+    let another_layer = http.replacen(the_layer, "handlers::later::lets_everyone_in,", 1);
     for (what, doctored) in [
+        ("another function on the layer", another_layer),
         ("a route after the layer", route_after_layer),
         ("a layer after the layer", layer_after_layer),
         ("another merge", another_merge),
@@ -829,8 +849,257 @@ async fn doors_a_sign_in_in_the_address_is_refused_but_on_the_add_on_page_start(
     Ok(())
 }
 
+/// What a browser sends before a page of another site may post JSON: its question (a CORS
+/// preflight).
+fn browsers_question(uri: &str) -> Result<Request<Body>> {
+    Ok(Request::options(uri)
+        .header("origin", "https://accounts.example")
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "content-type")
+        .body(Body::empty())?)
+}
+
+fn header_of<'a>(response: &'a Response<Body>, name: &str) -> Option<&'a str> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+}
+
 #[tokio::test]
-async fn doors_no_answer_carries_the_cors_header() -> Result<()> {
+async fn doors_the_set_up_callback_answers_a_page_of_another_site_and_no_other_route_does()
+-> Result<()> {
+    let callback_route = open_routes::OTHER_SITES_ROUTE;
+    assert_eq!(
+        callback_route,
+        ("POST", "/api/v1/extensions/account-setup/complete/:token")
+    );
+    assert!(
+        SPEC_OPEN.contains(&callback_route),
+        "the route that answers other sites is on the open list"
+    );
+
+    // The shop's management routes are mounted too, as in the walk of every route.
+    let (mut state, _) = server().await?;
+    let mut settings = state.settings.as_ref().clone();
+    settings.marketplace.installation_management = true;
+    settings.marketplace.startup_file = Some("/local/not-read/startup.json".into());
+    settings.marketplace.installed_startup_file = Some("/local/not-read/installed.json".into());
+    state.settings = std::sync::Arc::new(settings);
+    let app = router(state.clone());
+
+    // A one-time code nobody was given, of a length the handler takes.
+    let callback = format!(
+        "/api/v1/extensions/account-setup/complete/{}",
+        Uuid::new_v4().simple()
+    );
+
+    // The browser's question is answered without a sign-in, and no handler runs for it.
+    let asked = send(&app, browsers_question(&callback)?).await?;
+    assert_eq!(asked.status(), StatusCode::NO_CONTENT);
+    assert_eq!(header_of(&asked, "access-control-allow-origin"), Some("*"));
+    assert_eq!(
+        header_of(&asked, "access-control-allow-methods"),
+        Some("POST")
+    );
+    assert_eq!(
+        header_of(&asked, "access-control-allow-headers"),
+        Some("content-type")
+    );
+    assert!(
+        asked
+            .headers()
+            .get("access-control-allow-credentials")
+            .is_none(),
+        "no cookie or sign-in may go with a call from another site"
+    );
+    assert!(
+        body::to_bytes(asked.into_body(), 1 << 20).await?.is_empty(),
+        "the answer to the question carries nothing"
+    );
+
+    // The call itself is answered by the handler; whatever it answers, the page may read it.
+    let calls: Vec<(&str, Request<Body>)> = vec![
+        (
+            "a code nobody was given",
+            post_json(&callback, json!({"values": {"account": "x"}}))?,
+        ),
+        (
+            "a code too short",
+            post_json(
+                "/api/v1/extensions/account-setup/complete/short",
+                json!({"values": {}}),
+            )?,
+        ),
+        (
+            "a body that is not JSON",
+            Request::post(&callback)
+                .header("content-type", "text/plain")
+                .body(Body::from("x"))?,
+        ),
+    ];
+    for (what, request) in calls {
+        let response = send(&app, request).await?;
+        assert_ne!(response.status(), StatusCode::UNAUTHORIZED, "{what}");
+        assert!(
+            response.status().is_client_error(),
+            "{what}: {}",
+            response.status()
+        );
+        assert_eq!(
+            header_of(&response, "access-control-allow-origin"),
+            Some("*"),
+            "{what}"
+        );
+        assert!(
+            response
+                .headers()
+                .get("access-control-allow-credentials")
+                .is_none(),
+            "{what}"
+        );
+    }
+
+    // Every other method on the callback's address is refused as before, and to this site only.
+    for method in ["GET", "PUT", "PATCH", "DELETE"] {
+        let request = Request::builder()
+            .method(method)
+            .uri(&callback)
+            .header("origin", "https://accounts.example")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))?;
+        let response = send(&app, request).await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method}");
+        assert!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none(),
+            "{method}"
+        );
+    }
+    // So is an OPTIONS that is not a browser's question.
+    let plain = send(
+        &app,
+        Request::options(&callback)
+            .header("origin", "https://accounts.example")
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(plain.status(), StatusCode::UNAUTHORIZED);
+    assert!(plain.headers().get("access-control-allow-origin").is_none());
+
+    // No other route answers the question: every pattern of the router is asked.
+    let routes = every_route();
+    let mut asked_of = 0;
+    for pattern in routes.keys() {
+        if pattern == callback_route.1 {
+            continue;
+        }
+        let response = send(&app, browsers_question(&concrete(pattern))?).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "OPTIONS {pattern}"
+        );
+        for name in [
+            "access-control-allow-origin",
+            "access-control-allow-methods",
+            "access-control-allow-headers",
+            "access-control-allow-credentials",
+        ] {
+            assert!(
+                response.headers().get(name).is_none(),
+                "OPTIONS {pattern}: {name}"
+            );
+        }
+        asked_of += 1;
+    }
+    assert!(asked_of >= 210, "only {asked_of} patterns asked");
+    Ok(())
+}
+
+/// The layer itself, on a router of this test's own whose handlers only say yes: what the layer
+/// adds to a success, and to nothing else. (A real set-up from its start to its saved values
+/// needs an installed add-on with an account page; that is not made here.)
+#[tokio::test]
+async fn doors_a_set_up_callback_that_worked_is_readable_by_the_page_and_no_other_success_is()
+-> Result<()> {
+    use axum::routing::{get, post};
+
+    let (state, app) = server().await?;
+    let (_email, token) = sign_up(&app).await?;
+    let callback_route = open_routes::OTHER_SITES_ROUTE;
+    let yes = || async { StatusCode::OK };
+    let probe: Router = Router::new()
+        .route(callback_route.1, post(yes).get(yes))
+        .route("/api/v1/auth/login", post(yes))
+        .route("/api/v1/me/servers", get(yes).post(yes))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            open_routes::sign_in_layer,
+        ))
+        .with_state(state);
+    let callback = format!(
+        "/api/v1/extensions/account-setup/complete/{}",
+        Uuid::new_v4().simple()
+    );
+    let from_elsewhere = |method: &str, uri: &str, token: Option<&str>| -> Result<Request<Body>> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("origin", "https://accounts.example")
+            .header("content-type", "application/json");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        Ok(request.body(Body::from("{}"))?)
+    };
+
+    // The callback's success says that the page may read it; nothing more is said.
+    let saved = send(&probe, from_elsewhere("POST", &callback, None)?).await?;
+    assert_eq!(saved.status(), StatusCode::OK);
+    assert_eq!(header_of(&saved, "access-control-allow-origin"), Some("*"));
+    assert!(
+        saved
+            .headers()
+            .get("access-control-allow-credentials")
+            .is_none()
+    );
+
+    // Another open route's success, a signed-in route's success, and another method on the
+    // callback's own pattern (signed in, since it is not open) say no such thing.
+    let others = [
+        ("POST", "/api/v1/auth/login", None),
+        ("GET", "/api/v1/me/servers", Some(token.as_str())),
+        ("POST", "/api/v1/me/servers", Some(token.as_str())),
+        ("GET", callback.as_str(), Some(token.as_str())),
+    ];
+    for (method, uri, token) in others {
+        let response = send(&probe, from_elsewhere(method, uri, token)?).await?;
+        assert_eq!(response.status(), StatusCode::OK, "{method} {uri}");
+        assert!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none(),
+            "{method} {uri}"
+        );
+    }
+    // And the callback's other method still needs the sign-in.
+    let unsigned = send(&probe, from_elsewhere("GET", &callback, None)?).await?;
+    assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        unsigned
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn doors_no_other_answer_carries_the_cors_header() -> Result<()> {
     let (_state, app) = server().await?;
     let (_email, token) = sign_up(&app).await?;
     let origin = "http://elsewhere.example";
