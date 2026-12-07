@@ -10,8 +10,9 @@ const POSTGRES_0056: &str = include_str!("postgres/0056_live_streaming.sql");
 const POSTGRES_0069: &str = include_str!("postgres/0069_marketplace_sdk_namespace_owners.sql");
 const POSTGRES_0071: &str = include_str!("postgres/0071_marketplace_instance_journals.sql");
 const POSTGRES_0072: &str = include_str!("postgres/0072_marketplace_choice_revisions.sql");
+const POSTGRES_0078_EXTRA: &str = include_str!("postgres/0078_library_metadata_json.sql");
 
-const ADAPTED_VERSIONS: &[i64] = &[1, 6, 8, 14, 24, 26, 41, 42, 47, 50, 56, 69, 71, 72];
+const ADAPTED_VERSIONS: &[i64] = &[1, 6, 8, 14, 24, 26, 41, 42, 47, 50, 56, 69, 71, 72, 78];
 const SQLITE_BOOLEAN_DEFAULT_FALSE: &str = "BOOLEAN NOT NULL DEFAULT 0";
 const SQLITE_BOOLEAN_DEFAULT_TRUE: &str = "BOOLEAN NOT NULL DEFAULT 1";
 
@@ -70,6 +71,7 @@ fn adapt(migration: &Migration) -> Result<(Migration, bool)> {
         69 => sql = POSTGRES_0069.to_string(),
         71 => sql = POSTGRES_0071.to_string(),
         72 => sql = POSTGRES_0072.to_string(),
+        78 => sql.push_str(POSTGRES_0078_EXTRA),
         _ => {}
     }
 

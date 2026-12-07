@@ -9,6 +9,7 @@ pub mod download_broker;
 pub mod extensions;
 pub mod health;
 pub mod library;
+pub mod library_catalog;
 pub mod live;
 pub mod marketplace;
 pub mod media_interactions;

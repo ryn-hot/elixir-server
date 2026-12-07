@@ -61,6 +61,9 @@ use self::anime_matching_adapter::{
     build_mapping_targets, library_anime_match_batch_input,
 };
 
+pub(crate) mod folder_scans;
+pub(crate) mod local_folders;
+
 pub use anime_repair::{
     ANIME_LIBRARY_REPAIR_VERSION, AnimeLibraryRepairSnapshot, AnimeLibraryRepairTrigger,
     anime_library_repair_snapshot, run_anime_library_repair_for_state,
@@ -929,7 +932,7 @@ pub async fn ingest_acquisition_library_import_with_metadata(
             else {
                 anyhow::bail!("movie acquisition import has no usable file path");
             };
-            let Some(descriptor) = descriptor_from_acquisition_import_file(file).await? else {
+            let Some(descriptor) = descriptor_from_acquisition_import_file(pool, file).await? else {
                 anyhow::bail!("movie acquisition import file is missing or not a regular file");
             };
             let mut merged_ids = request.external_ids.clone();
@@ -970,7 +973,7 @@ pub async fn ingest_acquisition_library_import_with_metadata(
             AcquisitionLibraryImportResult {
                 media_item_id: movie_id,
                 files: vec![AcquisitionLibraryImportFileResult {
-                    path: descriptor.path,
+                    path: file.path.trim().to_string(),
                     media_file_id: media_file.id,
                     movie_id: Some(movie_id),
                     episode_id: None,
@@ -1029,7 +1032,8 @@ pub async fn ingest_acquisition_library_import_with_metadata(
                         file.path
                     );
                 };
-                let Some(descriptor) = descriptor_from_acquisition_import_file(file).await? else {
+                let Some(descriptor) = descriptor_from_acquisition_import_file(pool, file).await?
+                else {
                     anyhow::bail!(
                         "series acquisition import file '{}' is missing or not a regular file",
                         file.path
@@ -1077,7 +1081,7 @@ pub async fn ingest_acquisition_library_import_with_metadata(
                     update_episode_runtime_if_missing(pool, episode_id, duration).await?;
                 }
                 results.push(AcquisitionLibraryImportFileResult {
-                    path: descriptor.path,
+                    path: file.path.trim().to_string(),
                     media_file_id: media_file.id,
                     movie_id: None,
                     episode_id: Some(episode_id),
@@ -1122,6 +1126,7 @@ pub async fn ingest_acquisition_library_import_with_metadata(
 }
 
 async fn descriptor_from_acquisition_import_file(
+    pool: &AnyPool,
     file: &AcquisitionLibraryImportFile,
 ) -> Result<Option<FileDescriptor>> {
     let path = file.path.trim();
@@ -1132,6 +1137,8 @@ async fn descriptor_from_acquisition_import_file(
         Ok(metadata) if metadata.is_file() => metadata,
         _ => return Ok(None),
     };
+    let existing_path = observed_acquisition_alias(pool, path).await?;
+    let path = existing_path.as_deref().unwrap_or(path);
     Ok(Some(FileDescriptor {
         path: path.to_string(),
         size_bytes: Some(file_metadata.len() as i64).or(file.size_bytes),
@@ -1142,6 +1149,41 @@ async fn descriptor_from_acquisition_import_file(
         video_codec: None,
         audio_codec: None,
     }))
+}
+
+// Import already holds the shared library mutation guard. An observation can
+// identify a scan-first file only when the stored playback path still opens the
+// same physical file. Keep that path and return the requested spelling to the
+// import coordinator for its ledger.
+async fn observed_acquisition_alias(pool: &AnyPool, path: &str) -> Result<Option<String>> {
+    let source = PathBuf::from(path);
+    let Some(physical_id) =
+        tokio::task::spawn_blocking(move || local_folders::physical_identity(&source)).await?
+    else {
+        return Ok(None);
+    };
+    let aliases: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT mf.path FROM library_root_files observed
+         JOIN media_files mf ON mf.id = observed.media_file_id
+         WHERE observed.physical_id = $1
+           AND NOT EXISTS (SELECT 1 FROM media_files exact WHERE exact.path = $2)",
+    )
+    .bind(&physical_id)
+    .bind(path)
+    .fetch_all(pool)
+    .await?;
+    if aliases.is_empty() {
+        return Ok(None);
+    }
+    let verified = tokio::task::spawn_blocking(move || {
+        let mut aliases = aliases.into_iter().filter(|alias| {
+            local_folders::physical_identity(Path::new(alias)).as_deref()
+                == Some(physical_id.as_str())
+        });
+        aliases.next().filter(|_| aliases.next().is_none())
+    })
+    .await?;
+    Ok(verified)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1820,8 +1862,70 @@ async fn run_full_scan_with_classifier_and_anime_matching(
     force_reclassify: bool,
     hash_dedupe: bool,
 ) -> Result<()> {
+    run_scan(
+        pool, metadata, linkers, classifier_config, artwork, classifier, anime_matching,
+        candidates, force_metadata, force_reclassify, hash_dedupe, None, true,
+    ).await
+}
+
+async fn run_scan(
+    pool: &AnyPool,
+    metadata: Option<&MetadataService>,
+    linkers: Option<&LinkerService>,
+    classifier_config: Option<&ClassifierConfig>,
+    artwork: Option<&ArtworkService>,
+    classifier: &ClassifierPipeline,
+    anime_matching: &AnimeMatchingService,
+    candidates: Vec<MediaFileCandidate>,
+    force_metadata: bool,
+    force_reclassify: bool,
+    hash_dedupe: bool,
+    folder_batch: Option<&folder_scans::FolderBatch<'_>>,
+    reconcile_unseen: bool,
+) -> Result<()> {
     let _identity_mutation_guard = LIBRARY_IDENTITY_MUTATION_LOCK.lock().await;
     let _database_identity_guard = acquire_library_identity_database_guard(pool).await?;
+    run_scan_locked(
+        pool,
+        metadata,
+        linkers,
+        classifier_config,
+        artwork,
+        classifier,
+        anime_matching,
+        candidates,
+        force_metadata,
+        force_reclassify,
+        hash_dedupe,
+        folder_batch,
+        reconcile_unseen,
+    )
+    .await
+}
+
+async fn run_scan_locked(
+    pool: &AnyPool,
+    metadata: Option<&MetadataService>,
+    linkers: Option<&LinkerService>,
+    classifier_config: Option<&ClassifierConfig>,
+    artwork: Option<&ArtworkService>,
+    classifier: &ClassifierPipeline,
+    anime_matching: &AnimeMatchingService,
+    candidates: Vec<MediaFileCandidate>,
+    force_metadata: bool,
+    force_reclassify: bool,
+    hash_dedupe: bool,
+    folder_batch: Option<&folder_scans::FolderBatch<'_>>,
+    reconcile_unseen: bool,
+) -> Result<()> {
+    let candidates = match folder_batch {
+        Some(batch) => batch.retain_writable(pool, candidates).await?,
+        None if !reconcile_unseen => folder_scans::retain_external_writable(pool, candidates).await?,
+        None => candidates,
+    };
+    if candidates.is_empty() && !reconcile_unseen {
+        return Ok(());
+    }
     let (merged, mut seen_paths): (Vec<AggregatedCandidate>, HashSet<String>) =
         merge_candidates(candidates, hash_dedupe);
     let extension_store = ExtensionStore::new(pool);
@@ -1954,16 +2058,22 @@ async fn run_full_scan_with_classifier_and_anime_matching(
             && !has_applied_classification
             && !model_anime_candidate
         {
+            if let Some(batch) = folder_batch
+                && !batch.can_publish_candidate(pool, &candidate).await?
+            {
+                continue;
+            }
             let series_id = upsert_unresolved_series_stub(pool, &candidate.identity).await?;
             for file in candidate.files {
                 seen_paths.insert(file.descriptor.path.clone());
-                let media_file = upsert_media_file(
+                let media_file = upsert_scan_media_file(
                     pool,
                     series_id,
                     file.source_config_id,
                     &file.descriptor,
                     Some(&file.extension_metadata),
                     hash_dedupe,
+                    folder_batch,
                 )
                 .await?;
                 let outcome = classification_outcomes
@@ -2256,6 +2366,13 @@ async fn run_full_scan_with_classifier_and_anime_matching(
             candidate.identity.r#type = MediaType::Anime;
         }
 
+        // Import preparation can record a claim while metadata work is in
+        // flight. Recheck before publishing identity or file links.
+        if let Some(batch) = folder_batch
+            && !batch.can_publish_candidate(pool, &candidate).await?
+        {
+            continue;
+        }
         let mut candidate_linked = false;
         match candidate.identity.r#type {
             MediaType::Movie => {
@@ -2304,13 +2421,14 @@ async fn run_full_scan_with_classifier_and_anime_matching(
                 }
                 for file in candidate.files {
                     seen_paths.insert(file.descriptor.path.clone());
-                    let media_file = upsert_media_file(
+                    let media_file = upsert_scan_media_file(
                         pool,
                         movie_id,
                         file.source_config_id,
                         &file.descriptor,
                         Some(&file.extension_metadata),
                         hash_dedupe,
+                        folder_batch,
                     )
                     .await?;
                     let respect_completed_repair = matched_intent.is_none()
@@ -2705,13 +2823,14 @@ async fn run_full_scan_with_classifier_and_anime_matching(
                         // Provisional IDs, seasons, mappings, and metadata remain read-only.
                         for file in candidate.files {
                             seen_paths.insert(file.descriptor.path.clone());
-                            let media_file = upsert_media_file(
+                            let media_file = upsert_scan_media_file(
                                 pool,
                                 series_id,
                                 file.source_config_id,
                                 &file.descriptor,
                                 Some(&file.extension_metadata),
                                 hash_dedupe,
+                                folder_batch,
                             )
                             .await?;
                             let outcome = classification_outcomes
@@ -3025,13 +3144,14 @@ async fn run_full_scan_with_classifier_and_anime_matching(
                         }
                     }
                     seen_paths.insert(file.descriptor.path.clone());
-                    let media_file = upsert_media_file(
+                    let media_file = upsert_scan_media_file(
                         pool,
                         series_id,
                         file.source_config_id,
                         &file.descriptor,
                         Some(&file.extension_metadata),
                         hash_dedupe,
+                        folder_batch,
                     )
                     .await?;
                     if let Some(outcome) = classification_outcomes.get(&file.descriptor.path) {
@@ -3113,6 +3233,12 @@ async fn run_full_scan_with_classifier_and_anime_matching(
         extension_store
             .mark_managed_ingest_intent_matched(intent_id)
             .await?;
+    }
+
+    if !reconcile_unseen {
+        // Folder observations have their own reconciliation. External sources cannot
+        // establish that an unobserved local media file has disappeared.
+        return Ok(());
     }
 
     // Mark missing. A scan source can only prove that a file is absent when the
@@ -7917,24 +8043,7 @@ pub async fn run_extension_scan(
     force_metadata: bool,
     force_reclassify: bool,
 ) -> Result<()> {
-    let candidates = state
-        .extensions
-        .scan_all(None)
-        .await?;
-    let anime_matching = state.anime_inference.matching_service();
-    run_full_scan_with_anime_matching(
-        &state.db_pool,
-        Some(&state.metadata),
-        Some(&state.linkers),
-        Some(&state.settings.classifier),
-        Some(&state.artwork),
-        &anime_matching,
-        candidates,
-        force_metadata,
-        force_reclassify,
-        state.settings.library.hash_dedupe_enabled,
-    )
-    .await?;
+    state.library_scans.scan_all(state.clone(), force_metadata, force_reclassify).await?;
     request_anime_library_repair_after_scan(force_metadata);
     Ok(())
 }
@@ -8595,7 +8704,29 @@ async fn upsert_media_file(
     extension_metadata: Option<&HashMap<String, serde_json::Value>>,
     hash_dedupe: bool,
 ) -> Result<MediaFileUpsert> {
-    let probe_result = probe_media_file_for_ingest(file).await;
+    upsert_scan_media_file(
+        pool, legacy_item_id, source_config_id, file, extension_metadata, hash_dedupe, None,
+    )
+    .await
+}
+
+async fn upsert_scan_media_file(
+    pool: &AnyPool,
+    legacy_item_id: Uuid,
+    source_config_id: Option<Uuid>,
+    file: &FileDescriptor,
+    extension_metadata: Option<&HashMap<String, serde_json::Value>>,
+    hash_dedupe: bool,
+    folder_batch: Option<&folder_scans::FolderBatch<'_>>,
+) -> Result<MediaFileUpsert> {
+    let fresh_probe;
+    let probe_result = match folder_batch {
+        Some(batch) => batch.probe_for(&file.path)?,
+        None => {
+            fresh_probe = probe_media_file_for_ingest(file).await;
+            &fresh_probe
+        }
+    };
     let metadata = probe_result.as_ref().ok();
 
     let mut existing = None;
@@ -8627,7 +8758,7 @@ async fn upsert_media_file(
             source_config_id,
             file,
             extension_metadata,
-            &probe_result,
+            probe_result,
         )
         .await?;
         return Ok(MediaFileUpsert {
@@ -8656,7 +8787,7 @@ async fn upsert_media_file(
         )
         .execute(pool)
         .await?;
-    if let Ok(metadata) = &probe_result {
+    if let Ok(metadata) = probe_result {
         playback_probe::upsert_media_file_probe_success(
             pool,
             &id.to_string(),
@@ -8665,7 +8796,7 @@ async fn upsert_media_file(
         )
         .await?;
         sync_media_tracks(pool, id, metadata).await?;
-    } else if let Err(error) = &probe_result {
+    } else if let Err(error) = probe_result {
         playback_probe::upsert_media_file_probe_failure(pool, &id.to_string(), &file.path, error)
             .await?;
     }

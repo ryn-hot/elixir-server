@@ -424,6 +424,30 @@ pub fn router(state: AppState) -> Router {
             post(handlers::auth::complete_password_reset),
         )
         .route("/api/v1/library/items", get(handlers::library::list_items))
+        .route("/api/v1/library/browse", get(handlers::library::browse::items))
+        .route("/api/v1/library/folders", get(handlers::library::browse::folders))
+        .route(
+            "/api/v1/libraries",
+            get(handlers::library_catalog::libraries).post(handlers::library_catalog::create_library),
+        )
+        .route(
+            "/api/v1/libraries/:id",
+            patch(handlers::library_catalog::rename_library).delete(handlers::library_catalog::delete_library),
+        )
+        .route(
+            "/api/v1/libraries/:id/roots",
+            get(handlers::library_catalog::roots).post(handlers::library_catalog::add_root),
+        )
+        .route(
+            "/api/v1/libraries/:id/folder-roots",
+            get(handlers::library_catalog::folder_roots),
+        )
+        .route(
+            "/api/v1/libraries/:id/roots/:root_id",
+            delete(handlers::library_catalog::detach_root),
+        )
+        .route("/api/v1/libraries/:id/scan", post(handlers::library_catalog::scan))
+        .route("/api/v1/library/scans/:job_id", get(handlers::library_catalog::scan_status))
         .route(
             "/api/v1/library/owner-release/events",
             get(handlers::library::list_owner_release_events),

@@ -5,8 +5,8 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
-use tokio::process::Command;
 use tokio::time::timeout;
+use tokio::{io::AsyncReadExt, process::Command};
 
 const PACKET_DURATION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_SIDE_DATA_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -126,7 +126,81 @@ pub struct MediaMetadata {
 }
 
 pub async fn probe(path: &str) -> anyhow::Result<MediaMetadata> {
-    let output = Command::new("ffprobe")
+    probe_metadata(path, None).await
+}
+
+/// Probe a server-local scan candidate using an opened, validated file.
+pub(crate) async fn probe_local(
+    path: &std::path::Path,
+    input: std::fs::File,
+) -> anyhow::Result<MediaMetadata> {
+    let path = path.to_str().context("video path is not UTF-8")?;
+    timeout(Duration::from_secs(20), probe_metadata(path, Some(&input)))
+        .await
+        .context("local video probe timed out")?
+}
+
+fn metadata_command<'a>(
+    path: &'a str,
+    input: Option<&std::fs::File>,
+) -> anyhow::Result<(Command, &'a str)> {
+    let mut command = Command::new("ffprobe");
+    command.kill_on_drop(true);
+    let Some(_input) = input else {
+        return Ok((command, path));
+    };
+    command
+        .args(["-protocol_whitelist", "file"])
+        .args([
+            "-format_whitelist",
+            "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,mpegts,mpeg,ogg",
+        ])
+        .args(["-max_streams", "256"]);
+    #[cfg(unix)]
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut input = _input;
+        input.seek(SeekFrom::Start(0))?;
+        command.stdin(Stdio::from(input.try_clone()?));
+        return Ok((command, "/dev/fd/0"));
+    }
+    #[cfg(not(unix))]
+    Ok((command, path))
+}
+
+async fn metadata_output(
+    command: &mut Command,
+    bounded: bool,
+) -> anyhow::Result<std::process::Output> {
+    command.stdout(Stdio::piped());
+    if !bounded {
+        return Ok(command.output().await?);
+    }
+    const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
+    let mut child = command.stderr(Stdio::null()).spawn()?;
+    let stdout = child.stdout.take().context("ffprobe stdout is missing")?;
+    let mut bytes = Vec::new();
+    stdout
+        .take(MAX_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_JSON_BYTES,
+        "local video probe output exceeds limit"
+    );
+    Ok(std::process::Output {
+        status: child.wait().await?,
+        stdout: bytes,
+        stderr: Vec::new(),
+    })
+}
+
+async fn probe_metadata(
+    path: &str,
+    local: Option<&std::fs::File>,
+) -> anyhow::Result<MediaMetadata> {
+    let (mut command, input) = metadata_command(path, local)?;
+    command
         .arg("-v")
         .arg("quiet")
         .arg("-print_format")
@@ -134,11 +208,11 @@ pub async fn probe(path: &str) -> anyhow::Result<MediaMetadata> {
         .arg("-show_format")
         .arg("-show_streams")
         .arg("-show_chapters")
-        .arg(path)
-        .stdout(Stdio::piped())
-        .output()
+        .arg("-i")
+        .arg(input);
+    let output = metadata_output(&mut command, local.is_some())
         .await
-        .context("failed to spawn ffprobe")?;
+        .context("failed to run ffprobe")?;
 
     if !output.status.success() {
         anyhow::bail!(
@@ -155,7 +229,7 @@ pub async fn probe(path: &str) -> anyhow::Result<MediaMetadata> {
 
     match timeout(
         FRAME_SIDE_DATA_PROBE_TIMEOUT,
-        probe_video_frame_side_data(path),
+        probe_video_frame_side_data(path, local),
     )
     .await
     {
@@ -222,7 +296,7 @@ pub async fn probe(path: &str) -> anyhow::Result<MediaMetadata> {
     if stream_duration_seconds.is_none() {
         match timeout(
             PACKET_DURATION_PROBE_TIMEOUT,
-            probe_video_duration_by_packets(path),
+            probe_video_duration_by_packets(path, local),
         )
         .await
         {
@@ -286,10 +360,12 @@ pub async fn ffprobe_version() -> anyhow::Result<String> {
         .to_string())
 }
 
-async fn probe_video_duration_by_packets(path: &str) -> anyhow::Result<f32> {
-    let mut command = Command::new("ffprobe");
-    command.kill_on_drop(true);
-    let output = command
+async fn probe_video_duration_by_packets(
+    path: &str,
+    local: Option<&std::fs::File>,
+) -> anyhow::Result<f32> {
+    let (mut command, input) = metadata_command(path, local)?;
+    command
         .arg("-v")
         .arg("error")
         .arg("-select_streams")
@@ -298,9 +374,9 @@ async fn probe_video_duration_by_packets(path: &str) -> anyhow::Result<f32> {
         .arg("packet=pts_time")
         .arg("-of")
         .arg("csv=p=0")
-        .arg(path)
-        .stdout(Stdio::piped())
-        .output()
+        .arg("-i")
+        .arg(input);
+    let output = metadata_output(&mut command, local.is_some())
         .await
         .context("failed to probe packet timestamps")?;
 
@@ -322,10 +398,12 @@ async fn probe_video_duration_by_packets(path: &str) -> anyhow::Result<f32> {
     Ok(value)
 }
 
-async fn probe_video_frame_side_data(path: &str) -> anyhow::Result<FfprobeFrames> {
-    let mut command = Command::new("ffprobe");
-    command.kill_on_drop(true);
-    let output = command
+async fn probe_video_frame_side_data(
+    path: &str,
+    local: Option<&std::fs::File>,
+) -> anyhow::Result<FfprobeFrames> {
+    let (mut command, input) = metadata_command(path, local)?;
+    command
         .arg("-v")
         .arg("error")
         .arg("-print_format")
@@ -337,9 +415,9 @@ async fn probe_video_frame_side_data(path: &str) -> anyhow::Result<FfprobeFrames
         .arg("-show_frames")
         .arg("-show_entries")
         .arg("frame=stream_index,media_type,side_data_list")
-        .arg(path)
-        .stdout(Stdio::piped())
-        .output()
+        .arg("-i")
+        .arg(input);
+    let output = metadata_output(&mut command, local.is_some())
         .await
         .context("failed to probe video frame side data")?;
 

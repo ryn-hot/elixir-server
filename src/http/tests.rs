@@ -28516,3 +28516,136 @@ async fn extensions_delete_instance_is_idempotent() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn library_catalog_router_authorizes_settings_and_pages_past_legacy_limit() -> Result<()> {
+    async fn read(app: &Router, uri: &str, token: &str) -> Result<(StatusCode, Value)> {
+        let request = Request::get(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())?;
+        let response = app.clone().oneshot(request).await?;
+        let status = response.status();
+        let bytes = body::to_bytes(response.into_body(), 2 * 1024 * 1024).await?;
+        Ok((status, serde_json::from_slice(&bytes)?))
+    }
+
+    let scratch = tempdir()?;
+    let mut settings = auth_door_settings();
+    settings.database.url = format!(
+        "sqlite://{}",
+        scratch.path().join("catalog-router.sqlite").display()
+    );
+    settings.library.local_root = scratch.path().join("media").display().to_string();
+    settings.library.artwork_cache_dir = scratch.path().join("art").display().to_string();
+    settings.extensions.storage_root = scratch.path().join("extensions").display().to_string();
+    let (state, app) = auth_door_app(settings).await?;
+    for uri in ["/api/v1/library/browse", "/api/v1/libraries"] {
+        let anonymous = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty())?)
+            .await?;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let owner = test_new_user_token(&state).await?;
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/libraries")
+                .header("authorization", format!("Bearer {owner}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"name":"Router films","media_type":"movie"}"#,
+                ))?,
+        )
+        .await?;
+    assert_eq!(created.status(), StatusCode::OK);
+    let library: Value = serde_json::from_slice(&body::to_bytes(created.into_body(), 8192).await?)?;
+    assert_eq!(library["media_type"], "movie");
+    assert_eq!(library["is_default"], false);
+    let id = library["id"].as_str().context("custom library ID")?;
+
+    // Give the owner a fixed server home before creating a second account with its own home.
+    let home_id: String = sqlx::query_scalar("SELECT id FROM homes")
+        .fetch_one(&state.db_pool)
+        .await?;
+    crate::marketplace::preferences::local_setup::bind_initial_home(
+        &Database {
+            driver: state.db_driver,
+            pool: state.db_pool.clone(),
+        },
+        Uuid::parse_str(&home_id)?,
+        Uuid::new_v4(),
+    )
+    .await?;
+    let other = test_new_user_token(&state).await?;
+    let (status, refusal) = read(&app, &format!("/api/v1/libraries/{id}/roots"), &other).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refusal["code"], "owner_only");
+    let (status, roots) = read(
+        &app,
+        &format!("/api/v1/libraries/{id}/folder-roots"),
+        &other,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(roots, json!([]));
+
+    let mut tx = state.db_pool.begin().await?;
+    for index in 1..=201 {
+        let id = Uuid::from_u128(index).to_string();
+        let updated = if index == 201 {
+            "2000-01-01"
+        } else {
+            "2026-01-01"
+        };
+        sqlx::query("INSERT INTO movies(id,title,updated_at) VALUES($1,$2,$3)")
+            .bind(id)
+            .bind(format!("Title {index:03}"))
+            .bind(updated)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+
+    let last_id = Uuid::from_u128(201).to_string();
+    let (status, legacy) = read(&app, "/api/v1/library/items", &owner).await?;
+    assert_eq!(status, StatusCode::OK);
+    let legacy = legacy.as_array().context("legacy bare array")?;
+    assert_eq!(legacy.len(), 200);
+    assert!(
+        legacy
+            .iter()
+            .all(|card| card["id"].as_str() != Some(last_id.as_str()))
+    );
+
+    let base = "/api/v1/library/browse?library_id=movies&limit=100&include_total=true";
+    let mut uri = base.to_owned();
+    let mut seen = Vec::new();
+    for expected_size in [100, 100, 1] {
+        let (status, page) = read(&app, &uri, &owner).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["total"], 201);
+        let items = page["items"].as_array().context("browse page cards")?;
+        assert_eq!(items.len(), expected_size);
+        for card in items {
+            seen.push(card["id"].as_str().context("stable title ID")?.to_owned());
+        }
+        if expected_size == 1 {
+            assert!(page["next_cursor"].is_null());
+        } else {
+            let cursor = page["next_cursor"]
+                .as_str()
+                .context("continuation cursor")?;
+            uri = format!("{base}&cursor={cursor}");
+        }
+    }
+    assert_eq!(seen.last(), Some(&last_id));
+    assert_eq!(
+        seen.into_iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        201
+    );
+    Ok(())
+}

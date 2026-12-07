@@ -1,3 +1,6 @@
+#[path = "library_browse.rs"]
+pub mod browse;
+
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -263,8 +266,19 @@ pub struct ScanQuery {
 
 pub async fn scan(
     State(state): State<AppState>,
+    principal: crate::http::auth::CurrentPrincipal,
+    headers: HeaderMap,
     Query(params): Query<ScanQuery>,
 ) -> ApiResult<Json<&'static str>> {
+    crate::http::owner::require_server_owner(&state, &principal).await?;
+    principal.require(crate::authz::Capability::LibraryScan)?;
+    super::marketplace::validate_mutation_transport(
+        &state.auth_service,
+        principal.transport,
+        principal.account_session_id,
+        principal.csrf_revision,
+        &headers,
+    )?;
     run_extension_scan(&state, params.force_metadata, params.force_reclassify)
         .await
         .map_err(|e| crate::http::error::ApiError::internal(e.to_string()))?;
@@ -2012,49 +2026,42 @@ async fn resolve_library_item_card_lifecycle(
 ) -> ApiResult<LibraryItemCardLifecycleResponse> {
     let store = ExtensionStore::new(&state.db_pool);
     let owners = load_library_owner_responses(&store, item_id).await?;
+    let item_uuid = Uuid::parse_str(item_id)
+        .map_err(|_| ApiError::bad_request("library item id is invalid"))?;
+    let provenance = store
+        .get_managed_library_provenance(item_uuid)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let manager = match provenance {
+        Some(value) => Some(enrich_provenance_with_provider(&store, value).await?),
+        None => None,
+    };
+    Ok(project_card_lifecycle(owners, manager.as_ref()))
+}
+
+fn project_card_lifecycle(
+    owners: Vec<LibraryOwnerResponse>,
+    manager: Option<&ResolvedManagedLifecycle>,
+) -> LibraryItemCardLifecycleResponse {
     let primary_owner = primary_owner_response(&owners);
     let owner_release_supported = owners.iter().any(|owner| owner.release_supported);
     let (owner_release_status, owner_release_status_reason) = latest_owner_release_state(&owners);
-    let owner_release_label = owner_release_label(primary_owner.as_ref());
-    let item_uuid = Uuid::parse_str(item_id)
-        .map_err(|_| ApiError::bad_request("library item id is invalid"))?;
-    let Some(provenance) = store
-        .get_managed_library_provenance(item_uuid)
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-    else {
-        return Ok(LibraryItemCardLifecycleResponse {
-            can_stop_tracking: owner_release_supported,
-            owner_release_supported,
-            owner_release_label,
-            owner_release_status,
-            owner_release_status_reason,
-            primary_owner,
-            owners,
-            ..LibraryItemCardLifecycleResponse::default()
+    let manager_label = manager
+        .filter(|m| m.manager_implementation.is_some() || m.manager_label.is_some())
+        .map(|m| {
+            manager_display_name(m.manager_implementation.as_deref(), m.manager_label.as_deref())
         });
-    };
-    let lifecycle = enrich_provenance_with_provider(&store, provenance).await?;
-    let manager_label =
-        if lifecycle.manager_implementation.is_some() || lifecycle.manager_label.is_some() {
-            Some(manager_display_name(
-                lifecycle.manager_implementation.as_deref(),
-                lifecycle.manager_label.as_deref(),
-            ))
-        } else {
-            None
-        };
-    Ok(LibraryItemCardLifecycleResponse {
-        tracked_by_manager: true,
+    LibraryItemCardLifecycleResponse {
+        tracked_by_manager: manager.is_some(),
         manager_label,
-        can_stop_tracking: can_stop_tracking(&lifecycle) || owner_release_supported,
+        can_stop_tracking: owner_release_supported || manager.is_some_and(can_stop_tracking),
         owner_release_supported,
-        owner_release_label,
+        owner_release_label: owner_release_label(primary_owner.as_ref()),
         owner_release_status,
         owner_release_status_reason,
         primary_owner,
         owners,
-    })
+    }
 }
 
 async fn load_library_owner_responses(
@@ -2110,8 +2117,16 @@ fn library_owner_response(
             .map(|value| value.to_string()),
         release_capability: owner.release_capability.clone(),
         release_policy: owner.release_policy.clone(),
-        release_supported: owner_release_supported(owner),
-        release_label: owner_label(owner),
+        release_supported: owner_can_release(
+            &owner.owner_type,
+            owner.acquisition_subscription_id.is_some(),
+            &owner.release_capability,
+        ),
+        release_label: owner_action_label(
+            &owner.owner_type,
+            owner.owner_implementation.as_deref(),
+            owner.owner_label.as_deref(),
+        ),
         latest_release_status: latest_event.map(|event| event.status.clone()),
         latest_release_status_reason: latest_event.and_then(|event| event.status_reason.clone()),
         active: owner.active,
@@ -2180,25 +2195,26 @@ fn is_sensitive_audit_key(key: &str) -> bool {
         || normalized.ends_with("password")
 }
 
-fn owner_release_supported(owner: &MediaOwnership) -> bool {
-    match owner.owner_type.as_str() {
-        "acquisition" => owner.acquisition_subscription_id.is_some(),
+fn owner_can_release(owner_type: &str, has_subscription: bool, capability: &str) -> bool {
+    match owner_type {
+        "acquisition" => has_subscription,
         "extension" => matches!(
-            owner.release_capability.as_str(),
+            capability,
             "manager.remove_item" | "media.owner_release"
         ),
         _ => false,
     }
 }
 
-fn owner_label(owner: &MediaOwnership) -> String {
-    match owner.owner_type.as_str() {
+fn owner_action_label(
+    owner_type: &str,
+    implementation: Option<&str>,
+    label: Option<&str>,
+) -> String {
+    match owner_type {
         "acquisition" => "Stop Elixir acquisition monitoring".to_string(),
         "extension" => {
-            let display = manager_display_name(
-                owner.owner_implementation.as_deref(),
-                owner.owner_label.as_deref(),
-            );
+            let display = manager_display_name(implementation, label);
             format!("Stop tracking in {display}")
         }
         "external" => "Local import".to_string(),

@@ -12,6 +12,7 @@ pub mod extensions;
 pub mod http;
 pub mod legacy_arr;
 pub mod library;
+pub mod library_catalog;
 pub mod live;
 mod live_egress_common;
 pub mod marketplace;

@@ -158,9 +158,23 @@ impl ExtensionManager {
     }
 
     pub async fn scan_all(&self, since: Option<DateTime<Utc>>) -> Result<Vec<MediaFileCandidate>> {
+        self.scan_sources(since, true).await
+    }
+
+    pub(crate) async fn scan_external_sources(&self) -> Result<Vec<MediaFileCandidate>> {
+        self.scan_sources(None, false).await
+    }
+
+    async fn scan_sources(
+        &self,
+        since: Option<DateTime<Utc>>,
+        include_local: bool,
+    ) -> Result<Vec<MediaFileCandidate>> {
         let mut results = Vec::new();
         for reg in &self.file_sources {
-            if reg.manifest.capabilities.file_source {
+            if reg.manifest.capabilities.file_source
+                && (include_local || reg.manifest.id != "elixir.localfolder")
+            {
                 let mut entries = reg.source.scan(since).await?;
                 results.append(&mut entries);
             }
@@ -225,7 +239,7 @@ impl FileSource for LocalFolderSource {
                     }
                 }
             }
-            if let Some(candidate) = build_candidate_from_path(path, self.hash_files).await {
+            if let Some(candidate) = build_candidate_from_path(path, self.hash_files, None).await {
                 debug!("found media candidate at {}", candidate.files[0].path);
                 candidates.push(candidate);
             }
@@ -234,7 +248,11 @@ impl FileSource for LocalFolderSource {
     }
 }
 
-async fn build_candidate_from_path(path: &Path, hash_files: bool) -> Option<MediaFileCandidate> {
+pub(crate) async fn build_candidate_from_path(
+    path: &Path,
+    hash_files: bool,
+    library_kind: Option<MediaType>,
+) -> Option<MediaFileCandidate> {
     let file_name = path.file_stem()?.to_string_lossy().to_string();
     let mut parts = file_name.split(['.', ' ']).collect::<Vec<_>>();
     if parts.is_empty() {
@@ -254,11 +272,13 @@ async fn build_candidate_from_path(path: &Path, hash_files: bool) -> Option<Medi
     }
 
     let (season, episode) = parse_season_episode(&file_name);
-    let media_type = if season.is_some() || episode.is_some() {
-        MediaType::Series
-    } else {
-        MediaType::Movie
-    };
+    let media_type = library_kind.unwrap_or_else(|| {
+        if season.is_some() || episode.is_some() {
+            MediaType::Series
+        } else {
+            MediaType::Movie
+        }
+    });
     let mut cleaned_title =
         derive_clean_title(&file_name, media_type).unwrap_or_else(|| title.trim().to_string());
     if media_type == MediaType::Movie {
@@ -503,26 +523,28 @@ fn is_separator(byte: u8) -> bool {
 }
 
 async fn compute_hash(path: &str) -> Option<String> {
-    use tokio::io::AsyncReadExt;
     let file = tokio::fs::File::open(path).await.ok()?;
+    hash_open_file(file).await.ok()
+}
+
+pub(crate) async fn hash_open_file(file: tokio::fs::File) -> std::io::Result<String> {
     let mut reader = tokio::io::BufReader::new(file);
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 8192];
     let mut read = 0usize;
     loop {
-        match reader.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                hasher.update(&buf[..n]);
-                read += n;
-                if read > 10 * 1024 * 1024 {
-                    break;
-                }
-            }
-            Err(_) => return None,
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        read += n;
+        // Preserve the historical fingerprint, including the chunk that passes the cutoff.
+        if read > 10 * 1024 * 1024 {
+            break;
         }
     }
-    Some(hasher.finalize().to_hex().to_string())
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 #[cfg(test)]
