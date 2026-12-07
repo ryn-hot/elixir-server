@@ -1,3 +1,4 @@
+pub(crate) mod family_accounts;
 pub mod first_account;
 pub mod home_profiles;
 pub mod one_time_code;

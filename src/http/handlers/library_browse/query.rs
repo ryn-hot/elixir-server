@@ -1,28 +1,7 @@
 //! Build a keyset page over distinct catalog identities. Only server-owned SQL fragments enter
 //! the statement; search strings, positions, and catalog identifiers are always bound values.
-use super::{ApiResult, DatabaseDriver, Order, Position, Scope, Sort, View, internal};
-use sqlx::{AnyPool, any::AnyRow};
-
-#[derive(Default)]
-pub(super) struct Statement {
-    sql: String,
-    arguments: Vec<String>,
-}
-
-impl Statement {
-    fn bind(&mut self, value: impl Into<String>) -> String {
-        self.arguments.push(value.into());
-        format!("${}", self.arguments.len())
-    }
-
-    pub(super) async fn fetch(&self, pool: &AnyPool) -> ApiResult<Vec<AnyRow>> {
-        let mut query = sqlx::query(&self.sql);
-        for arg in &self.arguments {
-            query = query.bind(arg.as_str());
-        }
-        query.fetch_all(pool).await.map_err(internal)
-    }
-}
+use super::super::{LibraryQuery, WatchScope, visible_file_exists};
+use super::{Access, DatabaseDriver, Order, Position, Scope, Sort, View};
 
 const CATALOG: &str = "catalog AS (
  SELECT id, 'movie' AS kind, title, year, created_at AS added, metadata_json FROM movies
@@ -37,7 +16,7 @@ fn separator(driver: DatabaseDriver, column: &str) -> String {
     }
 }
 
-fn add_observations(q: &mut Statement, scope: &Scope, ctes: &mut Vec<String>) {
+fn add_observations(q: &mut LibraryQuery, scope: &Scope, access: &Access, ctes: &mut Vec<String>) {
     let where_root = if let Some(root) = &scope.root_id {
         format!("f.root_id = {}", q.bind(root))
     } else if let Some(library) = scope.library_id.as_ref().filter(|_| !scope.default_library) {
@@ -63,13 +42,22 @@ fn add_observations(q: &mut Statement, scope: &Scope, ctes: &mut Vec<String>) {
         )
     };
     ctes.push(format!("files AS (SELECT f.media_file_id, {tail} AS tail FROM library_root_files f WHERE {where_root}{prefix_match})"));
-    ctes.push("observed AS (
-        SELECT m.movie_id AS id, 'movie' AS kind, f.tail FROM files f JOIN movie_files m ON m.media_file_id=f.media_file_id
+    let library = scope.library_id.as_deref();
+    let root = scope.root_id.as_deref();
+    let movies = access.movie_sql("m.movie_id", Some("f.media_file_id"), library, root, |v| {
+        q.bind(v)
+    });
+    let episodes = access.episode_sql("e.id", Some("f.media_file_id"), library, root, |v| {
+        q.bind(v)
+    });
+    ctes.push(format!("observed AS (
+        SELECT m.movie_id AS id, 'movie' AS kind, f.tail FROM files f
+        JOIN movie_files m ON m.media_file_id=f.media_file_id WHERE {movies}
         UNION ALL
         SELECT e.series_id AS id, s.library_type AS kind, f.tail FROM files f
         JOIN episode_files ef ON ef.media_file_id=f.media_file_id JOIN episodes e ON e.id=ef.episode_id
-        JOIN series s ON s.id=e.series_id
-    )".into());
+        JOIN series s ON s.id=e.series_id WHERE {episodes}
+    )"));
 }
 
 fn genre_predicate(driver: DatabaseDriver, bind: &str) -> String {
@@ -99,15 +87,18 @@ fn genre_predicate(driver: DatabaseDriver, bind: &str) -> String {
 pub(super) fn build(
     driver: DatabaseDriver,
     scope: &Scope,
-    account: &str,
+    watch: &WatchScope,
+    access: &Access,
     position: Option<&Position>,
     limit: usize,
     count: bool,
-) -> Statement {
-    let mut q = Statement::default();
+) -> LibraryQuery {
+    let mut q = LibraryQuery::default();
     let mut ctes = vec![CATALOG.to_string()];
-    add_observations(&mut q, scope, &mut ctes);
-    let mut filters = Vec::new();
+    add_observations(&mut q, scope, access, &mut ctes);
+    let library = scope.library_id.as_deref();
+    let root = scope.root_id.as_deref();
+    let mut filters = vec![access.title_sql("c.kind", "c.id", library, root, |v| q.bind(v))];
     for kind in [scope.kind.as_deref(), scope.library_kind.as_deref()]
         .into_iter()
         .flatten()
@@ -135,15 +126,26 @@ pub(super) fn build(
     }
     let mut joins = "";
     if scope.view == View::ContinueWatching {
-        let user = q.bind(account);
+        let viewer = q.bind(&watch.identity);
+        let (movies, episodes) = if access.is_scoped() {
+            let play = access.clone().for_play();
+            (
+                visible_file_exists(&play, &mut q, "movie", "watch.item_id", library, root),
+                visible_file_exists(&play, &mut q, "episode", "watch.item_id", library, root),
+            )
+        } else {
+            ("TRUE".into(), "TRUE".into())
+        };
         ctes.push(format!(
             "continuing AS (
             SELECT CASE WHEN item_type='movie' THEN 'movie' ELSE 'series' END AS family,
                    CASE WHEN item_type='movie' THEN item_id ELSE series_id END AS id,
                    MAX(COALESCE(last_played_at, updated_at)) AS played
-            FROM user_media_state WHERE user_id={user} AND item_type IN ('movie','episode')
+            FROM {} watch WHERE {}={viewer}
+              AND ((item_type='movie' AND {movies}) OR (item_type='episode' AND {episodes}))
               AND NOT watched AND resume_seconds>0 AND duration_seconds>0 GROUP BY 1,2
-        )"
+        )",
+            watch.table, watch.key,
         ));
         joins = " JOIN continuing w ON w.id=c.id AND w.family=(CASE WHEN c.kind='movie' THEN 'movie' ELSE 'series' END)";
     }
@@ -172,11 +174,7 @@ pub(super) fn build(
             "EXISTS (SELECT 1 FROM observed o WHERE o.id=c.id AND o.kind=c.kind{direct})"
         ));
     }
-    let predicates = if filters.is_empty() {
-        "TRUE".into()
-    } else {
-        filters.join(" AND ")
-    };
+    let predicates = filters.join(" AND ");
     if scope.folders {
         ctes.push(format!(
             "children AS (

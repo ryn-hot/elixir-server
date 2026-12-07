@@ -20,8 +20,12 @@ async fn page(
     account: &str,
     folders: bool,
 ) -> ApiResult<KeyPage> {
-    let scope = Scope::resolve(&db.pool, query, folders).await?;
-    keys(&db.pool, db.driver, account, "profile", query, &scope).await
+    let access = Access::unrestricted();
+    let scope = Scope::resolve(&db.pool, query, folders, &access).await?;
+    keys(
+        &db.pool, db.driver, account, "profile", &access, query, &scope,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -229,9 +233,21 @@ async fn shelves_use_creation_and_the_current_accounts_latest_resumable_episode(
     };
     let result = page(&db, &keep, "one", false).await.unwrap();
     assert_eq!(result.items, vec![("series".into(), "show".into())]);
-    let cards = cards::hydrate(&db.pool, "one", &result.items, &["en".into()])
+    let access = Access::unrestricted();
+    let scope = Scope::resolve(&db.pool, &keep, false, &access)
         .await
         .unwrap();
+    let watch = WatchScope::new("one", &access);
+    let cards = cards::hydrate(
+        &db.pool,
+        &watch,
+        &access,
+        &scope,
+        &result.items,
+        &["en".into()],
+    )
+    .await
+    .unwrap();
     assert_eq!(cards[0].card.playback_state.as_ref().unwrap().item_id, "e1");
     assert_eq!(cards[0].card.progress, 0.35);
     assert!(!cards[0].card.lifecycle.tracked_by_manager);
@@ -352,19 +368,18 @@ async fn disposable_postgres_library_browse() {
     .unwrap();
     assert_eq!(second.items[0].1, movie_b);
     assert!(second.next_cursor.is_none());
-    let drama = page(
-        &db,
-        &BrowseQuery {
-            genre: Some("drama".into()),
-            ..query
-        },
-        "account",
-        false,
-    )
-    .await
-    .unwrap();
+    let drama_query = BrowseQuery {
+        genre: Some("drama".into()),
+        ..query
+    };
+    let drama = page(&db, &drama_query, "account", false).await.unwrap();
     assert_eq!(drama.total, Some(1));
-    let cards = cards::hydrate(&db.pool, "account", &drama.items, &[])
+    let access = Access::unrestricted();
+    let scope = Scope::resolve(&db.pool, &drama_query, false, &access)
+        .await
+        .unwrap();
+    let watch = WatchScope::new("account", &access);
+    let cards = cards::hydrate(&db.pool, &watch, &access, &scope, &drama.items, &[])
         .await
         .unwrap();
     assert_eq!(cards[0].card.genres, ["Drama"]);

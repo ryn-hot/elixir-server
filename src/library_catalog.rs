@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
-use sqlx::{AnyPool, Row, any::AnyRow};
+use sqlx::{Any, AnyPool, Row, Transaction, any::AnyRow};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,6 +72,21 @@ fn name_fields(name: &str) -> Result<(&str, String)> {
     Ok((name, name.to_lowercase()))
 }
 
+async fn lock_catalog_home(pool: &AnyPool) -> Result<(Transaction<'static, Any>, Option<Uuid>)> {
+    let home = crate::http::owner::server_home_id(pool).await?;
+    let mut tx = pool.begin().await?;
+    if let Some(home) = home {
+        // The same row serializes share edits, invite acceptance, and catalog
+        // removal. Lock before deleting sections or updating pending invites.
+        let locked = sqlx::query("UPDATE homes SET updated_at=updated_at WHERE id=$1")
+            .bind(home.to_string())
+            .execute(&mut *tx)
+            .await?;
+        anyhow::ensure!(locked.rows_affected() == 1, "library home changed");
+    }
+    Ok((tx, home))
+}
+
 pub async fn create_library(
     pool: &AnyPool,
     name: &str,
@@ -81,6 +96,7 @@ pub async fn create_library(
     if !matches!(media_type, "movie" | "series" | "anime") {
         return Err(CatalogError::InvalidType.into());
     }
+    let (mut tx, home) = lock_catalog_home(pool).await?;
     let row = sqlx::query(
         "INSERT INTO library_catalog (id,name,name_key,media_type) VALUES ($1,$2,$3,$4)
          ON CONFLICT (media_type,name_key) DO UPDATE SET name_key=excluded.name_key
@@ -90,18 +106,31 @@ pub async fn create_library(
     .bind(name)
     .bind(key)
     .bind(media_type)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
-    library(row)
+    if let Some(home) = home {
+        crate::family::sync_catalog_sections(&mut tx, home).await?;
+    }
+    let definition = library(row)?;
+    tx.commit().await?;
+    Ok(definition)
 }
 
 pub async fn rename_library(pool: &AnyPool, id: &str, name: &str) -> Result<LibraryDefinition> {
     let (name, key) = name_fields(name)?;
+    let (mut tx, home) = lock_catalog_home(pool).await?;
     let result = sqlx::query(
         "UPDATE library_catalog SET name=$1,name_key=$2 WHERE id=$3 RETURNING id,name,media_type,is_default",
-    ).bind(name).bind(key).bind(id).fetch_optional(pool).await;
+    ).bind(name).bind(key).bind(id).fetch_optional(&mut *tx).await;
     match result {
-        Ok(Some(row)) => library(row),
+        Ok(Some(row)) => {
+            if let Some(home) = home {
+                crate::family::sync_catalog_sections(&mut tx, home).await?;
+            }
+            let definition = library(row)?;
+            tx.commit().await?;
+            Ok(definition)
+        }
         Ok(None) => Err(CatalogError::UnknownLibrary.into()),
         Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
             Err(CatalogError::NameTaken.into())
@@ -114,10 +143,34 @@ pub async fn delete_library(pool: &AnyPool, id: &str) -> Result<()> {
     if matches!(id, "movies" | "series" | "anime") {
         return Err(CatalogError::DefaultLibrary.into());
     }
-    sqlx::query("DELETE FROM library_catalog WHERE id=$1 AND is_default=0")
+    let (mut tx, home) = lock_catalog_home(pool).await?;
+    let deleted = sqlx::query("DELETE FROM library_catalog WHERE id=$1 AND is_default=0")
         .bind(id)
-        .execute(pool)
-        .await?;
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if deleted != 0
+        && let Some(home) = home
+    {
+        let home_id = home.to_string();
+        sqlx::query(
+            "UPDATE home_invites SET status='revoked', updated_at=CURRENT_TIMESTAMP
+              WHERE home_id=$1 AND status='pending' AND EXISTS (
+                  SELECT 1 FROM invite_library_grants invited
+                  JOIN library_sections section ON section.id=invited.library_section_id
+                  WHERE invited.invite_id=home_invites.id AND section.home_id=$1 AND section.key=$2)",
+        ).bind(&home_id).bind(id).execute(&mut *tx).await?;
+        let severed = sqlx::query("DELETE FROM library_sections WHERE home_id=$1 AND key=$2")
+            .bind(&home_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if severed != 0 {
+            crate::family::invalidate_home_catalog(&mut tx, home, None, "library_removed").await?;
+        }
+    }
+    tx.commit().await?;
     Ok(())
 }
 

@@ -428,7 +428,7 @@ pub(super) async fn authorize_network_configuration(
     .map_err(map_error)?;
     Ok(())
 }
-pub(super) fn validate_mutation_transport(
+pub(crate) fn validate_mutation_transport(
     auth: &AuthService,
     transport: AccountAuthTransport,
     session: Uuid,

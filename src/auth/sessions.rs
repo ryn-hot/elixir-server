@@ -124,6 +124,7 @@ pub struct SessionPrincipal {
     pub remember_device: bool,
     pub csrf_revision: i32,
     pub capability_revision: i64,
+    pub profile_selection_revision: i64,
     pub session_expires_at: DateTime<Utc>,
 }
 
@@ -139,6 +140,10 @@ pub enum AuthSessionError {
     SessionExpired,
     #[error("account session has no valid principal")]
     InvalidPrincipal,
+    #[error("active account membership is unavailable")]
+    HomeUnavailable,
+    #[error("fresh guardian verification is required")]
+    GuardianVerificationRequired,
     #[error("selected profile is unavailable to this account session")]
     ProfileUnavailable,
     #[error("account-session profile changed concurrently")]
@@ -199,6 +204,7 @@ struct PrincipalRow {
     csrf_revision: i32,
     last_seen_at: String,
     capability_revision: i64,
+    profile_selection_revision: i64,
     session_expires_at: String,
 }
 
@@ -231,6 +237,7 @@ impl TryFrom<PrincipalRow> for SessionPrincipal {
             remember_device: row.remember_device != 0,
             csrf_revision: row.csrf_revision,
             capability_revision: row.capability_revision,
+            profile_selection_revision: row.profile_selection_revision,
             session_expires_at: parse_timestamp(&row.session_expires_at)?,
         })
     }
@@ -243,9 +250,25 @@ impl AuthService {
         user_id: Uuid,
         context: LoginContext,
     ) -> Result<LoginTokens, AuthSessionError> {
+        self.issue_login_tokens_for_home(pool, user_id, None, context)
+            .await
+    }
+
+    pub(crate) async fn issue_login_tokens_for_home(
+        &self,
+        pool: &AnyPool,
+        user_id: Uuid,
+        preferred_home_id: Option<Uuid>,
+        context: LoginContext,
+    ) -> Result<LoginTokens, AuthSessionError> {
         let mut transaction = pool.begin().await?;
         let tokens = self
-            .issue_login_tokens_in_transaction(&mut transaction, user_id, context)
+            .issue_login_tokens_in_transaction(
+                &mut transaction,
+                user_id,
+                preferred_home_id,
+                context,
+            )
             .await?;
         transaction.commit().await?;
         Ok(tokens)
@@ -255,12 +278,12 @@ impl AuthService {
         &self,
         transaction: &mut Transaction<'_, Any>,
         user_id: Uuid,
+        preferred_home_id: Option<Uuid>,
         context: LoginContext,
     ) -> Result<LoginTokens, AuthSessionError> {
         let context = normalize_context(context)?;
-        let bootstrap = ensure_owner_home_in_transaction(transaction, user_id)
-            .await
-            .map_err(AuthSessionError::Bootstrap)?;
+        let (home_id, role, profile) =
+            resolve_login_profile(transaction, user_id, preferred_home_id).await?;
         let now = Utc::now();
         let refresh_expires_at = self.session_expiration(now, context.remember_device)?;
         let session_id = Uuid::new_v4();
@@ -281,8 +304,8 @@ impl AuthService {
         )
         .bind(session_id.to_string())
         .bind(user_id.to_string())
-        .bind(bootstrap.home.id.to_string())
-        .bind(bootstrap.profile.id.to_string())
+        .bind(home_id.to_string())
+        .bind(profile.id.to_string())
         .bind(context.device_name)
         .bind(context.device_type)
         .bind(context.client_name)
@@ -307,13 +330,7 @@ impl AuthService {
         .await?;
 
         let (access_token, access_expires_at) = self
-            .sign_session_access_token(
-                user_id,
-                session_id,
-                bootstrap.home.id,
-                bootstrap.profile.id,
-                bootstrap.membership.role,
-            )
+            .sign_session_access_token(user_id, session_id, home_id, profile.id, role)
             .map_err(AuthSessionError::TokenSigning)?;
         let csrf_token = self.csrf_token(session_id, 1)?;
         Ok(LoginTokens {
@@ -322,15 +339,11 @@ impl AuthService {
             refresh_token,
             refresh_expires_at,
             session_id,
-            home_id: bootstrap.home.id,
-            profile_id: bootstrap.profile.id,
-            role: bootstrap.membership.role,
+            home_id,
+            profile_id: profile.id,
+            role,
             csrf_token,
-            profile: SessionProfile {
-                id: bootstrap.profile.id,
-                display_name: bootstrap.profile.display_name,
-                profile_type: bootstrap.profile.profile_type,
-            },
+            profile,
         })
     }
 
@@ -344,14 +357,18 @@ impl AuthService {
         let context = normalize_context(context)?;
         let presented_hash = self.hash_refresh_token(presented_token)?;
         let mut transaction = pool.begin().await?;
-        let claimed = sqlx::query(
-            "UPDATE refresh_tokens
-             SET used_at = CURRENT_TIMESTAMP
-             WHERE token_hash = $1 AND used_at IS NULL AND revoked_at IS NULL",
+        // Revocation locks the account session before updating its tokens.
+        // This first write takes the same lock without a SQLite read upgrade.
+        let locked = sqlx::query(
+            "UPDATE account_sessions SET last_seen_at = last_seen_at
+             WHERE id = (SELECT session_id FROM refresh_tokens WHERE token_hash = $1)",
         )
         .bind(&presented_hash)
         .execute(&mut *transaction)
         .await?;
+        if locked.rows_affected() != 1 {
+            return Err(AuthSessionError::InvalidRefreshToken);
+        }
         let state = load_refresh_state(&mut transaction, &presented_hash)
             .await?
             .ok_or(AuthSessionError::InvalidRefreshToken)?;
@@ -360,25 +377,19 @@ impl AuthService {
         let token_family = parse_uuid(&state.token_family)?;
         let now = Utc::now();
 
-        if claimed.rows_affected() != 1 {
-            if state.used_at.is_some() {
-                let event_id = revoke_family_in_transaction(
-                    &mut transaction,
-                    session_id,
-                    token_family,
-                    "refresh_token_reuse",
-                )
-                .await?;
-                transaction.commit().await?;
-                if let Some(event_id) = event_id {
-                    self.publish_authorization_revocation(event_id);
-                }
-                return Err(AuthSessionError::RefreshTokenReused);
+        if state.used_at.is_some() {
+            let event_id = revoke_family_in_transaction(
+                &mut transaction,
+                session_id,
+                token_family,
+                "refresh_token_reuse",
+            )
+            .await?;
+            transaction.commit().await?;
+            if let Some(event_id) = event_id {
+                self.publish_authorization_revocation(event_id);
             }
-            if state.token_revoked_at.is_some() || state.session_revoked_at.is_some() {
-                return Err(AuthSessionError::SessionRevoked);
-            }
-            return Err(AuthSessionError::InvalidState("refresh-token claim"));
+            return Err(AuthSessionError::RefreshTokenReused);
         }
         if state.token_revoked_at.is_some() || state.session_revoked_at.is_some() {
             return Err(AuthSessionError::SessionRevoked);
@@ -387,6 +398,17 @@ impl AuthService {
             || parse_timestamp(&state.session_expires_at)? <= now
         {
             return Err(AuthSessionError::SessionExpired);
+        }
+        let claimed = sqlx::query(
+            "UPDATE refresh_tokens
+             SET used_at = CURRENT_TIMESTAMP
+             WHERE token_hash = $1 AND used_at IS NULL AND revoked_at IS NULL",
+        )
+        .bind(&presented_hash)
+        .execute(&mut *transaction)
+        .await?;
+        if claimed.rows_affected() != 1 {
+            return Err(AuthSessionError::InvalidState("refresh-token claim"));
         }
 
         let remember_device = state.remember_device != 0;
@@ -601,18 +623,25 @@ impl AuthService {
         current_profile_id: Uuid,
         selected_profile_id: Uuid,
         verified_pin_hash: Option<&str>,
+        verified_guardian_hash: Option<&str>,
     ) -> Result<SessionPrincipal, AuthSessionError> {
         let expected_pin_hash = verified_pin_hash.unwrap_or_default();
         let mut transaction = pool.begin().await?;
         let profile_available: Option<i64> = sqlx::query_scalar(
             "SELECT 1
-             FROM profiles
-             WHERE id = $1
-               AND home_id = $2
-               AND COALESCE(CAST(pin_hash AS TEXT), '') = $3
+             FROM profiles AS candidate
+             WHERE candidate.id = $1
+               AND candidate.home_id = $2
+               AND candidate.archived_at IS NULL
+               AND COALESCE(CAST(candidate.pin_hash AS TEXT), '') = $3
                AND (
-                   (profile_type = 'account' AND user_id = $4)
-                   OR (profile_type = 'managed' AND user_id IS NULL)
+                   (candidate.profile_type = 'account' AND candidate.user_id = $4)
+                   OR (candidate.profile_type = 'managed' AND candidate.user_id IS NULL
+                       AND EXISTS (
+                           SELECT 1 FROM home_members
+                           WHERE home_id = $2 AND user_id = $4
+                             AND status = 'active' AND role = 'owner'
+                       ))
                )",
         )
         .bind(selected_profile_id.to_string())
@@ -636,10 +665,27 @@ impl AuthService {
             return Ok(principal);
         }
 
+        let requires_guardian = sqlx::query_scalar::<_, i64>(
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM profiles
+             WHERE id = $1 AND home_id = $2 AND profile_type = 'managed'
+               AND (restriction_policy_id IS NOT NULL OR $3
+                 OR EXISTS (SELECT 1 FROM family_access_state WHERE singleton=1))",
+        )
+        .bind(current_profile_id.to_string())
+        .bind(home_id.to_string())
+        .bind(self.config.family_access_enabled)
+        .fetch_one(&mut *transaction)
+        .await?
+            > 0;
+        if requires_guardian && verified_guardian_hash.is_none() {
+            return Err(AuthSessionError::GuardianVerificationRequired);
+        }
+
         let csrf_revision: Option<i32> = sqlx::query_scalar(
             "UPDATE account_sessions
              SET active_profile_id = $1,
                  csrf_revision = csrf_revision + 1,
+                 profile_selection_revision = profile_selection_revision + 1,
                  last_seen_at = CURRENT_TIMESTAMP
              WHERE id = $2
                AND user_id = $3
@@ -647,15 +693,35 @@ impl AuthService {
                AND active_profile_id = $5
                AND revoked_at IS NULL
                AND csrf_revision < $6
+               AND profile_selection_revision < $12
+               AND EXISTS (
+                   SELECT 1 FROM home_members
+                   WHERE home_id = $4 AND user_id = $3 AND status = 'active'
+               )
+               AND (
+                   NOT EXISTS (
+                       SELECT 1 FROM profiles
+                       WHERE id = $5 AND home_id = $4 AND profile_type = 'managed'
+                         AND (restriction_policy_id IS NOT NULL OR $13
+                           OR EXISTS (SELECT 1 FROM family_access_state WHERE singleton=1))
+                   )
+                   OR EXISTS (SELECT 1 FROM users WHERE id = $3 AND password_hash = $11)
+               )
                AND EXISTS (
                    SELECT 1
-                   FROM profiles
-                   WHERE id = $7
-                     AND home_id = $8
-                     AND COALESCE(CAST(pin_hash AS TEXT), '') = $9
+                   FROM profiles AS candidate
+                   WHERE candidate.id = $7
+                     AND candidate.home_id = $8
+                     AND candidate.archived_at IS NULL
+                     AND COALESCE(CAST(candidate.pin_hash AS TEXT), '') = $9
                      AND (
-                         (profile_type = 'account' AND user_id = $10)
-                         OR (profile_type = 'managed' AND user_id IS NULL)
+                         (candidate.profile_type = 'account' AND candidate.user_id = $10)
+                         OR (candidate.profile_type = 'managed' AND candidate.user_id IS NULL
+                             AND EXISTS (
+                                 SELECT 1 FROM home_members
+                                 WHERE home_id = $8 AND user_id = $10
+                                   AND status = 'active' AND role = 'owner'
+                             ))
                      )
                )
              RETURNING csrf_revision",
@@ -670,11 +736,14 @@ impl AuthService {
         .bind(home_id.to_string())
         .bind(expected_pin_hash)
         .bind(user_id.to_string())
+        .bind(verified_guardian_hash)
+        .bind(i64::MAX)
+        .bind(self.config.family_access_enabled)
         .fetch_optional(&mut *transaction)
         .await?;
         if csrf_revision.is_none() {
-            let current: Option<(String, i32, Option<String>)> = sqlx::query_as(
-                "SELECT active_profile_id, csrf_revision, CAST(revoked_at AS TEXT)
+            let current: Option<(String, i32, i64, Option<String>)> = sqlx::query_as(
+                "SELECT active_profile_id, csrf_revision, profile_selection_revision, CAST(revoked_at AS TEXT)
                  FROM account_sessions
                  WHERE id = $1 AND user_id = $2 AND home_id = $3",
             )
@@ -683,7 +752,9 @@ impl AuthService {
             .bind(home_id.to_string())
             .fetch_optional(&mut *transaction)
             .await?;
-            let Some((active_profile_id, current_csrf_revision, revoked_at)) = current else {
+            let Some((active_profile_id, current_csrf_revision, selection_revision, revoked_at)) =
+                current
+            else {
                 return Err(AuthSessionError::InvalidPrincipal);
             };
             if revoked_at.is_some() {
@@ -692,7 +763,7 @@ impl AuthService {
             if active_profile_id != current_profile_id.to_string() {
                 return Err(AuthSessionError::ProfileSwitchConflict);
             }
-            if current_csrf_revision < MAX_CSRF_REVISION {
+            if current_csrf_revision < MAX_CSRF_REVISION && selection_revision < i64::MAX {
                 return Err(AuthSessionError::ProfileUnavailable);
             }
             let event_id = revoke_session_in_transaction(
@@ -841,6 +912,17 @@ async fn load_principal(
     decode_active_principal(row)
 }
 
+pub(crate) async fn principal_for_session(
+    pool: &AnyPool,
+    user_id: Uuid,
+    session_id: Uuid,
+) -> Result<SessionPrincipal, AuthSessionError> {
+    load_principal(pool, user_id, session_id)
+        .await?
+        .map(|(principal, _)| principal)
+        .ok_or(AuthSessionError::InvalidPrincipal)
+}
+
 async fn load_principal_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     user_id: Uuid,
@@ -878,6 +960,7 @@ const PRINCIPAL_QUERY: &str = "SELECT
             p.display_name AS profile_display_name,
             CAST(CASE WHEN s.remember_device THEN 1 ELSE 0 END AS BIGINT) AS remember_device,
             s.csrf_revision,
+            s.profile_selection_revision,
             CAST(s.last_seen_at AS TEXT) AS last_seen_at,
             authorization_revision.revision AS capability_revision,
             CAST(s.expires_at AS TEXT) AS session_expires_at
@@ -885,6 +968,7 @@ const PRINCIPAL_QUERY: &str = "SELECT
          JOIN profiles AS p
            ON p.id = s.active_profile_id
           AND p.home_id = s.home_id
+          AND p.archived_at IS NULL
          JOIN home_members AS hm
            ON hm.home_id = s.home_id
           AND hm.user_id = s.user_id
@@ -897,9 +981,108 @@ const PRINCIPAL_QUERY: &str = "SELECT
            AND s.revoked_at IS NULL
            AND (
                (p.profile_type = 'account' AND p.user_id = s.user_id)
-               OR (p.profile_type = 'managed' AND p.user_id IS NULL)
+               OR (p.profile_type = 'managed' AND p.user_id IS NULL AND hm.role = 'owner')
            )
          LIMIT 1";
+
+async fn resolve_login_profile(
+    transaction: &mut Transaction<'_, Any>,
+    user_id: Uuid,
+    preferred_home_id: Option<Uuid>,
+) -> Result<(Uuid, HomeRole, SessionProfile), AuthSessionError> {
+    let user = user_id.to_string();
+    let selected_home = if let Some(home_id) = preferred_home_id {
+        Some(home_id)
+    } else {
+        let owns_home = sqlx::query_scalar::<_, i64>(
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM homes WHERE owner_user_id = $1",
+        )
+        .bind(&user)
+        .fetch_one(&mut **transaction)
+        .await?
+            > 0;
+        if owns_home {
+            None
+        } else {
+            let homes = sqlx::query_scalar::<_, String>(
+                "SELECT home_id FROM home_members
+                 WHERE user_id = $1 AND status = 'active' ORDER BY home_id LIMIT 2",
+            )
+            .bind(&user)
+            .fetch_all(&mut **transaction)
+            .await?;
+            match homes.as_slice() {
+                [home] => Some(parse_uuid(home)?),
+                [] => {
+                    let has_membership_history = sqlx::query_scalar::<_, i64>(
+                        "SELECT CAST(CASE WHEN
+                               EXISTS (SELECT 1 FROM family_managed_accounts WHERE user_id = $1)
+                               OR EXISTS (SELECT 1 FROM home_members WHERE user_id = $1)
+                             THEN 1 ELSE 0 END AS BIGINT)",
+                    )
+                    .bind(&user)
+                    .fetch_one(&mut **transaction)
+                    .await?
+                        > 0;
+                    if has_membership_history {
+                        return Err(AuthSessionError::HomeUnavailable);
+                    }
+                    None
+                }
+                _ => return Err(AuthSessionError::HomeUnavailable),
+            }
+        }
+    };
+
+    if let Some(home_id) = selected_home {
+        // The membership is also locked by a concurrent share-removal write.
+        let role = sqlx::query_scalar::<_, String>(
+            "UPDATE home_members SET updated_at = updated_at
+             WHERE home_id = $1 AND user_id = $2 AND status = 'active'
+             RETURNING role",
+        )
+        .bind(home_id.to_string())
+        .bind(&user)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .ok_or(AuthSessionError::HomeUnavailable)?;
+        let (profile_id, display_name) = sqlx::query_as::<_, (String, String)>(
+            "SELECT profiles.id, display_name FROM profiles
+             JOIN profile_authorization_revisions AS revisions
+               ON revisions.profile_id = profiles.id AND revisions.home_id = profiles.home_id
+             WHERE profiles.home_id = $1 AND profiles.user_id = $2
+               AND profiles.profile_type = 'account' AND profiles.archived_at IS NULL",
+        )
+        .bind(home_id.to_string())
+        .bind(&user)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .ok_or(AuthSessionError::HomeUnavailable)?;
+        return Ok((
+            home_id,
+            HomeRole::try_from(role.as_str())
+                .map_err(|_| AuthSessionError::InvalidState("home role"))?,
+            SessionProfile {
+                id: parse_uuid(&profile_id)?,
+                display_name,
+                profile_type: ProfileType::Account,
+            },
+        ));
+    }
+
+    let bootstrap = ensure_owner_home_in_transaction(transaction, user_id)
+        .await
+        .map_err(AuthSessionError::Bootstrap)?;
+    Ok((
+        bootstrap.home.id,
+        bootstrap.membership.role,
+        SessionProfile {
+            id: bootstrap.profile.id,
+            display_name: bootstrap.profile.display_name,
+            profile_type: bootstrap.profile.profile_type,
+        },
+    ))
+}
 
 async fn revoke_family_in_transaction(
     transaction: &mut Transaction<'_, Any>,
@@ -923,6 +1106,22 @@ async fn revoke_session_in_transaction(
     session_id: Uuid,
     reason: &str,
 ) -> Result<Option<Uuid>, AuthSessionError> {
+    let Some(event) = revoke_session_rows_in_transaction(transaction, session_id, reason).await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(
+        append_authorization_revocation_in_transaction(transaction, &event)
+            .await?
+            .id,
+    ))
+}
+
+pub(crate) async fn revoke_session_rows_in_transaction(
+    transaction: &mut Transaction<'_, Any>,
+    session_id: Uuid,
+    reason: &str,
+) -> Result<Option<NewAuthorizationRevocation>, AuthSessionError> {
     let revoked: Option<RevokedSessionRow> = sqlx::query_as(
         "UPDATE account_sessions
          SET revoked_at = CURRENT_TIMESTAMP,
@@ -950,17 +1149,12 @@ async fn revoke_session_in_transaction(
         return Ok(None);
     };
     let profile_id = revoked.profile_id.as_deref().map(parse_uuid).transpose()?;
-    let event = append_authorization_revocation_in_transaction(
-        transaction,
-        &NewAuthorizationRevocation::account_session(
-            parse_uuid(&home_id)?,
-            session_id,
-            profile_id,
-            reason,
-        ),
-    )
-    .await?;
-    Ok(Some(event.id))
+    Ok(Some(NewAuthorizationRevocation::account_session(
+        parse_uuid(&home_id)?,
+        session_id,
+        profile_id,
+        reason,
+    )))
 }
 
 fn generate_refresh_token() -> SensitiveToken {
@@ -1097,6 +1291,164 @@ mod tests {
             .execute(&database.pool)
             .await?;
         Ok(user_id)
+    }
+
+    #[tokio::test]
+    async fn family_membership_uses_the_invited_home_and_cannot_bootstrap_after_removal()
+    -> Result<()> {
+        let database = test_database().await?;
+        let auth = test_auth()?;
+        let owner = create_user(&database).await?;
+        let owner_session = auth
+            .issue_login_tokens(&database.pool, owner, LoginContext::default())
+            .await?;
+        let member = create_user(&database).await?;
+        let profile = Uuid::new_v4();
+        let home = owner_session.home_id.to_string();
+        sqlx::query(
+            "INSERT INTO home_members(id, home_id, user_id, role, status)
+             VALUES ($1, $2, $3, 'viewer', 'active')",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&home)
+        .bind(member.to_string())
+        .execute(&database.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO profiles(id, home_id, user_id, profile_type, display_name)
+             VALUES ($1, $2, $3, 'account', 'Family member')",
+        )
+        .bind(profile.to_string())
+        .bind(&home)
+        .bind(member.to_string())
+        .execute(&database.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO profile_authorization_revisions (profile_id, home_id) VALUES ($1, $2)",
+        )
+        .bind(profile.to_string())
+        .bind(&home)
+        .execute(&database.pool)
+        .await?;
+        sqlx::query("INSERT INTO family_managed_accounts (user_id) VALUES ($1)")
+            .bind(member.to_string())
+            .execute(&database.pool)
+            .await?;
+        let member_session = auth
+            .issue_login_tokens(&database.pool, member, LoginContext::default())
+            .await?;
+        assert_eq!(member_session.home_id, owner_session.home_id);
+        assert_eq!(member_session.profile_id, profile);
+        assert_eq!(member_session.role, HomeRole::Viewer);
+        assert!(matches!(
+            auth.issue_login_tokens_for_home(
+                &database.pool,
+                member,
+                Some(Uuid::new_v4()),
+                LoginContext::default(),
+            )
+            .await,
+            Err(AuthSessionError::HomeUnavailable)
+        ));
+        sqlx::query(
+            "UPDATE home_members SET status = 'suspended' WHERE home_id = $1 AND user_id = $2",
+        )
+        .bind(&home)
+        .bind(member.to_string())
+        .execute(&database.pool)
+        .await?;
+        assert!(matches!(
+            auth.issue_login_tokens(&database.pool, member, LoginContext::default())
+                .await,
+            Err(AuthSessionError::HomeUnavailable)
+        ));
+        let home_count: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS BIGINT) FROM homes")
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(home_count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn family_managed_profile_exit_needs_fresh_proof_only_switches_advance_selection()
+    -> Result<()> {
+        let database = test_database().await?;
+        let auth = test_auth()?;
+        let user = create_user(&database).await?;
+        let login = auth
+            .issue_login_tokens(&database.pool, user, LoginContext::default())
+            .await?;
+        let home = login.home_id.to_string();
+        let child = Uuid::new_v4();
+        let policy = Uuid::new_v4();
+        sqlx::query("INSERT INTO restriction_policies (id, home_id, name, preset) VALUES ($1, $2, 'Kids', 'kids')")
+            .bind(policy.to_string())
+            .bind(&home)
+            .execute(&database.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO profiles (id, home_id, profile_type, display_name, restriction_policy_id)
+             VALUES ($1, $2, 'managed', 'Kids', $3)",
+        )
+        .bind(child.to_string())
+        .bind(&home)
+        .bind(policy.to_string())
+        .execute(&database.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO profile_authorization_revisions (profile_id, home_id) VALUES ($1, $2)",
+        )
+        .bind(child.to_string())
+        .bind(&home)
+        .execute(&database.pool)
+        .await?;
+        let child_principal = auth
+            .select_active_profile(
+                &database.pool,
+                user,
+                login.session_id,
+                login.home_id,
+                login.profile_id,
+                child,
+                None,
+                None,
+            )
+            .await?;
+        assert_eq!(child_principal.profile_selection_revision, 2);
+        assert!(matches!(
+            auth.select_active_profile(
+                &database.pool,
+                user,
+                login.session_id,
+                login.home_id,
+                child,
+                login.profile_id,
+                None,
+                None,
+            )
+            .await,
+            Err(AuthSessionError::GuardianVerificationRequired)
+        ));
+        let still_child = principal_for_session(&database.pool, user, login.session_id).await?;
+        assert_eq!(still_child.profile_id, child);
+        assert_eq!(still_child.profile_selection_revision, 2);
+
+        // The HTTP verifier hands the current stored hash to the transaction.
+        let adult_principal = auth
+            .select_active_profile(
+                &database.pool,
+                user,
+                login.session_id,
+                login.home_id,
+                child,
+                login.profile_id,
+                None,
+                Some("hashed"),
+            )
+            .await?;
+        assert_eq!(adult_principal.profile_id, login.profile_id);
+        assert_eq!(adult_principal.profile_selection_revision, 3);
+        Ok(())
     }
 
     #[tokio::test]

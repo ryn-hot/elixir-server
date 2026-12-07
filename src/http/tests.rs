@@ -8978,7 +8978,7 @@ async fn signup_and_password_reset_flow() -> Result<()> {
 
 /// Settings for the sign-up and reset tests: the default sign-up mode
 /// (`first_account`) on a database in memory of its own.
-fn auth_door_settings() -> Settings {
+pub(super) fn auth_door_settings() -> Settings {
     let mut settings = test_settings_with_db();
     settings.database.url = format!(
         "sqlite:file:http-auth-doors-{}?mode=memory&cache=shared",
@@ -8988,7 +8988,7 @@ fn auth_door_settings() -> Settings {
     settings
 }
 
-async fn auth_door_app(settings: Settings) -> Result<(AppState, Router)> {
+pub(super) async fn auth_door_app(settings: Settings) -> Result<(AppState, Router)> {
     let database = Database::connect(&settings.database).await?;
     database.run_migrations().await?;
     let auth_service = AuthService::new(settings.auth.clone())?;
@@ -28647,5 +28647,91 @@ async fn library_catalog_router_authorizes_settings_and_pages_past_legacy_limit(
             .len(),
         201
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn family_access_router_filters_parental_catalog_and_protects_artwork() -> Result<()> {
+    async fn get(app: &Router, path: &str, token: Option<&str>) -> Result<axum::response::Response> {
+        let request = Request::get(path);
+        let request = if let Some(token) = token {
+            request.header("authorization", format!("Bearer {token}"))
+        } else {
+            request
+        };
+        Ok(app.clone().oneshot(request.body(Body::empty())?).await?)
+    }
+
+    let media = tempdir()?;
+    let mut settings = auth_door_settings();
+    settings.auth.family_access_enabled = true;
+    settings.library.artwork_cache_dir = media.path().join("art").display().to_string();
+    settings.library.local_root = media.path().join("library").display().to_string();
+    settings.extensions.storage_root = media.path().join("extensions").display().to_string();
+    let (state, app) = auth_door_app(settings).await?;
+    let token = test_new_user_token(&state).await?;
+    let session = get(&app, "/api/v1/auth/session", Some(&token)).await?;
+    assert_eq!(session.status(), StatusCode::OK);
+    let session: Value = serde_json::from_slice(&body::to_bytes(session.into_body(), 8192).await?)?;
+    let home = session["home_id"].as_str().context("owner home")?;
+    let child = Uuid::new_v4().to_string();
+    let movies_section = format!("{home}:movies");
+    let mut tx = state.db_pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO restriction_policies(id,home_id,name,preset,max_rating,allow_unrated)
+         VALUES ('child-policy',$1,'Kids','kids','older_kid',FALSE)",
+    ).bind(home).execute(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO profiles(id,home_id,profile_type,display_name,restriction_policy_id)
+         VALUES ($1,$2,'managed','Child','child-policy')",
+    ).bind(&child).bind(home).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO profile_authorization_revisions(profile_id,home_id) VALUES ($1,$2)")
+        .bind(&child).bind(home).execute(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO library_sections(id,home_id,key,display_name,media_type)
+         VALUES ($1,$2,'movies','Movies','movie') ON CONFLICT(home_id,key) DO NOTHING",
+    ).bind(&movies_section).bind(home).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO library_grants(id,profile_id,library_section_id) VALUES ('child-movies',$1,$2)")
+        .bind(&child).bind(&movies_section).execute(&mut *tx).await?;
+    let mut artworks = Vec::new();
+    for (title, rating, level) in [("Family film", "G", 0_i64), ("Adult film", "R", 3_i64)] {
+        let movie = Uuid::new_v4().to_string();
+        let artwork = Uuid::new_v4().to_string();
+        let file = media.path().join(format!("{artwork}.png"));
+        std::fs::write(&file, format!("fixture for {title}"))?;
+        sqlx::query("INSERT INTO movies(id,title) VALUES ($1,$2)")
+            .bind(&movie).bind(title).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO family_media_ratings (item_type,item_id,rating_system,rating_code,rating_level)
+             VALUES ('movie',$1,'us_mpa',$2,$3)",
+        ).bind(&movie).bind(rating).bind(level).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO artwork_refs(id,owner_type,owner_id,kind,url)
+             VALUES ($1,'movie',$2,'poster','https://fixture.invalid/artwork.png')",
+        ).bind(&artwork).bind(&movie).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO artwork_cache(id,artwork_id,local_path) VALUES ($1,$1,$2)")
+            .bind(&artwork).bind(file.to_string_lossy().as_ref()).execute(&mut *tx).await?;
+        artworks.push(format!("/api/v1/artwork/{artwork}"));
+    }
+    tx.commit().await?;
+
+    assert_eq!(get(&app, &artworks[0], None).await?.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(get(&app, &artworks[1], Some(&token)).await?.status(), StatusCode::OK);
+    let change = Request::post(format!("/api/v1/profiles/{child}/select"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))?;
+    assert_eq!(app.clone().oneshot(change).await?.status(), StatusCode::OK);
+
+    let browse = get(&app, "/api/v1/library/browse?include_total=true", Some(&token)).await?;
+    assert_eq!(browse.status(), StatusCode::OK);
+    let page: Value = serde_json::from_slice(&body::to_bytes(browse.into_body(), 65536).await?)?;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"][0]["title"], "Family film");
+    let image = get(&app, &artworks[0], Some(&token)).await?;
+    assert_eq!(image.status(), StatusCode::OK);
+    assert_eq!(image.headers()["cache-control"], "private, no-store");
+    assert_eq!(get(&app, &artworks[1], Some(&token)).await?.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&app, "/api/v1/acquisition/subscriptions", Some(&token)).await?.status(), StatusCode::FORBIDDEN);
     Ok(())
 }

@@ -19,16 +19,18 @@ use sqlx::{Row, any::AnyRow};
 use uuid::Uuid;
 
 use crate::{
+    authz::Capability,
     config::RunEnvironment,
     db::models::MediaType,
+    family::Access,
     http::{
-        auth::CurrentUser,
+        auth::{CurrentPrincipal, CurrentUser},
         error::{ApiError, ApiResult},
     },
     media::ffprobe,
     media_interactions::{
         MediaSegmentJobListFilters, PlaybackInteractionPreferences, list_media_segment_jobs,
-        load_or_create_playback_preferences,
+        load_or_create_scoped_playback_preferences,
     },
     metrics::{
         AUTOPLAY_TRANSITIONS, PLAY_DECISIONS, PLAY_ERRORS, PLAY_LATENCY, PLAYBACK_CAPACITY_LEVELS,
@@ -89,6 +91,14 @@ use tokio::{
     process::Command,
 };
 use tracing::{info, warn};
+
+#[path = "playback/family.rs"]
+mod family_scope;
+pub use family_scope::run_family_playback_revocations;
+use family_scope::{Binding, WatchOwner};
+#[cfg(test)]
+#[path = "playback/family_tests.rs"]
+mod family_tests;
 
 const AUTOPLAY_SESSION_IDLE_TIMEOUT_SECONDS: i64 = 4 * 60 * 60;
 
@@ -373,14 +383,17 @@ pub async fn playback_readiness_probe(
 
 pub async fn get_item_watch_state(
     State(state): State<AppState>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
     AxumPath((item_type, item_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Json<ManualWatchStateResponse>> {
+    let access = Access::load(&state, &user).await?;
+    require_watch_item(&state, &access, &item_type, &item_id).await?;
     let (context, _media_file_id, duration_seconds) =
         resolve_manual_watch_state_context(&state, &item_type, &item_id).await?;
-    let playback_state = load_user_media_state(&state, user.user_id, &context)
-        .await?
-        .unwrap_or_else(|| default_playback_state_contract(&context, duration_seconds));
+    let playback_state =
+        load_watch_state(&state, WatchOwner::from_access(&user, &access), &context)
+            .await?
+            .unwrap_or_else(|| default_playback_state_contract(&context, duration_seconds));
 
     Ok(Json(ManualWatchStateResponse {
         ok: true,
@@ -391,13 +404,15 @@ pub async fn get_item_watch_state(
 
 pub async fn mark_item_watched(
     State(state): State<AppState>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
     AxumPath((item_type, item_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
     body: Option<Json<ManualWatchStateRequest>>,
 ) -> ApiResult<Json<ManualWatchStateResponse>> {
     apply_manual_watch_state_action(
         &state,
-        user.user_id,
+        &user,
+        &headers,
         &item_type,
         &item_id,
         ManualWatchStateAction::Watched,
@@ -408,13 +423,15 @@ pub async fn mark_item_watched(
 
 pub async fn mark_item_unwatched(
     State(state): State<AppState>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
     AxumPath((item_type, item_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
     body: Option<Json<ManualWatchStateRequest>>,
 ) -> ApiResult<Json<ManualWatchStateResponse>> {
     apply_manual_watch_state_action(
         &state,
-        user.user_id,
+        &user,
+        &headers,
         &item_type,
         &item_id,
         ManualWatchStateAction::Unwatched,
@@ -425,13 +442,15 @@ pub async fn mark_item_unwatched(
 
 pub async fn reset_item_watch_progress(
     State(state): State<AppState>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
     AxumPath((item_type, item_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
     body: Option<Json<ManualWatchStateRequest>>,
 ) -> ApiResult<Json<ManualWatchStateResponse>> {
     apply_manual_watch_state_action(
         &state,
-        user.user_id,
+        &user,
+        &headers,
         &item_type,
         &item_id,
         ManualWatchStateAction::ResetProgress,
@@ -644,10 +663,17 @@ struct PlaybackItemContext {
 pub async fn play(
     State(state): State<AppState>,
     headers: HeaderMap,
-    user: CurrentUser,
+    user: CurrentPrincipal,
     Json(body): Json<PlayRequest>,
 ) -> ApiResult<Json<PlayResponse>> {
     let latency_timer = PLAY_LATENCY.with_label_values(&["pending"]).start_timer();
+    let access = Access::load(&state, &user).await?.for_play();
+    if access.enforces_family() {
+        user.require(Capability::MediaPlay)?;
+    }
+    family_mutation_transport(&state, &user, &headers, access.enforces_family())?;
+    let binding = Binding::capture(&state, &user, &access).await?;
+    let watch_owner = WatchOwner::from_access(&user, &access);
     let movie = sqlx::query("SELECT runtime_seconds FROM movies WHERE id = $1 LIMIT 1")
         .bind(&body.media_item_id)
         .fetch_optional(&state.db_pool)
@@ -675,6 +701,9 @@ pub async fn play(
             runtime_seconds: None,
         }
     };
+    access
+        .require_title(&state.db_pool, item.r#type.as_str(), &body.media_item_id)
+        .await?;
 
     let requested_file_id = body
         .preferred_file_id
@@ -708,7 +737,7 @@ pub async fn play(
         .fetch_optional(&state.db_pool)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-        Some(episode.ok_or_else(|| ApiError::not_found("episode not found for item"))?)
+        Some(episode.ok_or_else(|| missing_playback_item(&access, "episode not found for item"))?)
     } else if let Some(file_or_legacy_episode_id) = requested_file_id {
         sqlx::query_scalar::<_, String>(
             "SELECT id FROM episodes WHERE id = $1 AND series_id = $2 LIMIT 1",
@@ -725,11 +754,12 @@ pub async fn play(
         && explicit_episode_id.is_none()
         && requested_file_id.is_none()
     {
-        select_series_episode_for_playback(&state, &body.media_item_id, user.user_id).await?
+        select_series_episode_for_playback(&state, &body.media_item_id, watch_owner, &access)
+            .await?
     } else {
         None
     };
-    let scoped_episode_id = explicit_episode_id.clone().or_else(|| {
+    let mut scoped_episode_id = explicit_episode_id.clone().or_else(|| {
         auto_episode_choice
             .as_ref()
             .map(|choice| choice.episode_id.clone())
@@ -748,34 +778,45 @@ pub async fn play(
         requested_file_id
     };
 
-    let rows = match item.r#type {
-        MediaType::Movie => {
-            sqlx::query(
-                "SELECT mf.id, mf.path, mf.container, mf.video_codec, mf.audio_codec, COALESCE(mf.width, 0) as width, COALESCE(mf.height, 0) as height, COALESCE(mf.bitrate_bps, 0) as bitrate_bps, mf.size_bytes FROM media_files mf JOIN movie_files mlf ON mlf.media_file_id = mf.id WHERE mlf.movie_id = $1 AND mf.scan_state = 'ok'",
-            )
-            .bind(&body.media_item_id)
-            .fetch_all(&state.db_pool)
-            .await
-        }
-        _ if scoped_episode_id.is_some() => {
-            sqlx::query(
-                "SELECT DISTINCT mf.id, mf.path, mf.container, mf.video_codec, mf.audio_codec, COALESCE(mf.width, 0) as width, COALESCE(mf.height, 0) as height, COALESCE(mf.bitrate_bps, 0) as bitrate_bps, mf.size_bytes FROM media_files mf JOIN episode_files ef ON ef.media_file_id = mf.id JOIN episodes e ON e.id = ef.episode_id WHERE e.series_id = $1 AND e.id = $2 AND mf.scan_state = 'ok'",
-            )
-            .bind(&body.media_item_id)
-            .bind(scoped_episode_id.as_deref().unwrap_or_default())
-            .fetch_all(&state.db_pool)
-            .await
-        }
+    let mut arguments = vec![body.media_item_id.clone()];
+    let mut bind = |value: String| {
+        arguments.push(value);
+        format!("${}", arguments.len())
+    };
+    let (joins, scope_filter, permission) = match item.r#type {
+        MediaType::Movie => (
+            "JOIN movie_files mlf ON mlf.media_file_id=mf.id",
+            "mlf.movie_id=$1".to_string(),
+            access.movie_sql("mlf.movie_id", Some("mf.id"), None, None, &mut bind),
+        ),
         _ => {
-            sqlx::query(
-                "SELECT DISTINCT mf.id, mf.path, mf.container, mf.video_codec, mf.audio_codec, COALESCE(mf.width, 0) as width, COALESCE(mf.height, 0) as height, COALESCE(mf.bitrate_bps, 0) as bitrate_bps, mf.size_bytes FROM media_files mf JOIN episode_files ef ON ef.media_file_id = mf.id JOIN episodes e ON e.id = ef.episode_id WHERE e.series_id = $1 AND mf.scan_state = 'ok'",
+            let episode_filter = scoped_episode_id
+                .as_ref()
+                .map(|id| format!(" AND e.id={}", bind(id.clone())))
+                .unwrap_or_default();
+            (
+                "JOIN episode_files ef ON ef.media_file_id=mf.id JOIN episodes e ON e.id=ef.episode_id",
+                format!("e.series_id=$1{episode_filter}"),
+                access.episode_sql("e.id", Some("mf.id"), None, None, &mut bind),
             )
-            .bind(&body.media_item_id)
-            .fetch_all(&state.db_pool)
-            .await
         }
+    };
+    let sql = format!(
+        "SELECT DISTINCT mf.id, mf.path, mf.container, mf.video_codec, mf.audio_codec,
+                 CAST(COALESCE(mf.width,0) AS BIGINT) AS width,
+                 CAST(COALESCE(mf.height,0) AS BIGINT) AS height,
+                 CAST(COALESCE(mf.bitrate_bps,0) AS BIGINT) AS bitrate_bps, mf.size_bytes
+         FROM media_files mf {joins}
+         WHERE {scope_filter} AND mf.scan_state='ok' AND ({permission})"
+    );
+    let mut query = sqlx::query(&sql);
+    for argument in &arguments {
+        query = query.bind(argument);
     }
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let rows = query
+        .fetch_all(&state.db_pool)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let mut files = Vec::new();
     for row in rows {
@@ -798,11 +839,15 @@ pub async fn play(
         } else {
             "no playable files for item"
         };
-        return Err(ApiError::not_found(message));
+        return Err(missing_playback_item(&access, message));
     }
 
     let network_class = classify_playback_network(body.network_type.as_deref());
-    let share_id = validated_share_id(body.share_id.as_deref())?;
+    let share_id = if access.is_scoped() {
+        Some(user.profile_id.to_string())
+    } else {
+        validated_share_id(body.share_id.as_deref())?
+    };
     let request_transport = playback_request_transport(&headers);
     enforce_remote_transport_policy(&state.settings, network_class, &request_transport)?;
     let profile = profile_for_network(&state.settings.playback, Some(network_class.as_str()));
@@ -829,8 +874,34 @@ pub async fn play(
         Some(network_class.as_str()),
         item.runtime_seconds,
     )
-    .ok_or_else(|| ApiError::not_found("requested file not found"))?;
+    .ok_or_else(|| missing_playback_item(&access, "requested file not found"))?;
 
+    if access.enforces_family()
+        && !matches!(item.r#type, MediaType::Movie)
+        && scoped_episode_id.is_none()
+    {
+        let mut arguments = vec![body.media_item_id.clone(), selected.id.clone()];
+        let predicate = access.episode_sql("e.id", Some("ef.media_file_id"), None, None, |value| {
+            arguments.push(value);
+            format!("${}", arguments.len())
+        });
+        let sql = format!(
+            "SELECT e.id FROM episodes e JOIN episode_files ef ON ef.episode_id=e.id
+             WHERE e.series_id=$1 AND ef.media_file_id=$2 AND ({predicate})
+             ORDER BY e.season_number, e.episode_number, e.id LIMIT 1"
+        );
+        let mut query = sqlx::query_scalar::<_, String>(&sql);
+        for argument in &arguments {
+            query = query.bind(argument);
+        }
+        scoped_episode_id = Some(
+            query
+                .fetch_optional(&state.db_pool)
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?
+                .ok_or_else(|| ApiError::not_found("requested file not found"))?,
+        );
+    }
     let playback_context = resolve_playback_item_context(
         &state,
         &body.media_item_id,
@@ -839,9 +910,22 @@ pub async fn play(
         &selected.id,
     )
     .await?;
+    if access.enforces_family() {
+        let context = playback_context
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("requested file not found"))?;
+        access
+            .require_play(
+                &state.db_pool,
+                &context.item_type,
+                &context.item_id,
+                &selected.id,
+            )
+            .await?;
+    }
     let persisted_resume_seconds = if body.start_position_seconds.is_none() {
         if let Some(context) = playback_context.as_ref() {
-            load_resume_seconds(&state, user.user_id, context).await?
+            load_resume_seconds(&state, watch_owner, context).await?
         } else {
             None
         }
@@ -852,7 +936,13 @@ pub async fn play(
     let mut media_capabilities =
         ensure_media_file_probe(&state.db_pool, &selected.id, &selected.path)
             .await
-            .map_err(playback_probe_error)?;
+            .map_err(|error| {
+                if access.is_scoped() {
+                    ApiError::not_found("media source is not readable")
+                } else {
+                    playback_probe_error(error)
+                }
+            })?;
     attach_external_subtitles(&state, &selected.id, &mut media_capabilities).await?;
     if !playback_plan_contract_allowed(&state.settings) {
         record_playback_error_labels(
@@ -1139,7 +1229,23 @@ pub async fn play(
         serde_json::to_string(&remote_policy).map_err(|e| ApiError::internal(e.to_string()))?;
     let job_state_json = transcode_state.clone();
 
-    sqlx::query::<sqlx::Any>("INSERT INTO playback_sessions (id, user_id, server_id, media_file_id, mode, state, network_type, logical_position_seconds, duration_seconds, client_capabilities, transcode_state, token, token_expires_at, share_id, remote_policy_json, playback_plan_json, job_state_json, selected_item_type, selected_item_id, selected_series_id, selected_season_id, selected_episode_id, playback_context_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)")
+    let persist = async {
+        let mut tx = state.db_pool.begin().await.map_err(|error| ApiError::internal(error.to_string()))?;
+        if let Some(binding) = binding {
+            binding.lock(&mut tx).await?;
+        }
+        sqlx::query::<sqlx::Any>(
+            "INSERT INTO playback_sessions (
+                id, user_id, server_id, media_file_id, mode, state, network_type, logical_position_seconds,
+                duration_seconds, client_capabilities, transcode_state, token, token_expires_at, share_id,
+                remote_policy_json, playback_plan_json, job_state_json, selected_item_type, selected_item_id,
+                selected_series_id, selected_season_id, selected_episode_id, playback_context_json,
+                account_session_id, home_id, profile_id, capability_revision, profile_selection_revision
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28
+            )",
+        )
         .bind(session_id.to_string())
         .bind(user.user_id.to_string())
         .bind(server_id.to_string())
@@ -1163,15 +1269,27 @@ pub async fn play(
         .bind(playback_context.as_ref().and_then(|context| context.season_id.clone()))
         .bind(playback_context.as_ref().and_then(|context| context.episode_id.clone()))
         .bind(playback_context_json)
-        .execute(&state.db_pool)
+        .bind(binding.map(|value| value.account_session_id.to_string()))
+        .bind(binding.map(|value| value.home_id.to_string()))
+        .bind(binding.map(|value| value.profile_id.to_string()))
+        .bind(binding.map(|value| value.capability_revision))
+        .bind(binding.map(|value| value.selection_revision))
+        .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+        tx.commit().await.map_err(|error| ApiError::internal(error.to_string()))
+    }.await;
+    if let Err(error) = persist {
+        state.transcodes.stop_and_remove(session_id).await;
+        return Err(error);
+    }
 
     let playback_state = if let Some(context) = playback_context.as_ref() {
         Some(
             apply_playback_progress_update(
                 &state,
-                user.user_id,
+                watch_owner,
+                binding,
                 &session_id.to_string(),
                 &selected.id,
                 context,
@@ -1188,13 +1306,21 @@ pub async fn play(
     } else {
         None
     };
-    let segments = load_active_media_segments(&state, &selected.id).await?;
-    let playback_preferences = load_or_create_playback_preferences(&state.db_pool, user.user_id)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut segments = load_active_media_segments(&state, &selected.id).await?;
+    if access.is_scoped() {
+        segments.retain_mut(|segment| playback_segment_visible(segment, playback_context.as_ref()));
+    }
+    let playback_preferences = load_or_create_scoped_playback_preferences(
+        &state.db_pool,
+        watch_owner.user_id,
+        watch_owner.profile_id,
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     let up_next = compute_up_next_metadata(
         &state,
-        user.user_id,
+        watch_owner,
+        &access,
         playback_context.as_ref(),
         resolved_duration,
         &playback_preferences,
@@ -1237,6 +1363,14 @@ pub async fn play(
     };
 
     Ok(Json(response))
+}
+
+fn missing_playback_item(access: &Access, detail: &str) -> ApiError {
+    if access.is_scoped() {
+        ApiError::not_found("media not found")
+    } else {
+        ApiError::not_found(detail)
+    }
 }
 
 async fn resolve_duration_seconds(
@@ -1440,27 +1574,30 @@ fn playback_context_json(
     .to_string()
 }
 
-async fn load_user_media_state(
+async fn load_watch_state(
     state: &AppState,
-    user_id: Uuid,
+    owner: WatchOwner,
     context: &PlaybackItemContext,
 ) -> ApiResult<Option<PlaybackStateContract>> {
-    let row = sqlx::query(
+    let sql = format!(
         "SELECT resume_seconds, duration_seconds,
                 CASE WHEN watched THEN 1 ELSE 0 END as watched,
                 CAST(watched_at AS TEXT) as watched_at,
                 CAST(last_played_at AS TEXT) as last_played_at,
                 state_source
-         FROM user_media_state
-         WHERE user_id = $1 AND item_type = $2 AND item_id = $3
+         FROM {table}
+         WHERE {key} = $1 AND item_type = $2 AND item_id = $3
          LIMIT 1",
-    )
-    .bind(user_id.to_string())
-    .bind(&context.item_type)
-    .bind(&context.item_id)
-    .fetch_optional(&state.db_pool)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+        table = owner.table(),
+        key = owner.column(),
+    );
+    let row = sqlx::query(&sql)
+        .bind(owner.key())
+        .bind(&context.item_type)
+        .bind(&context.item_id)
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
 
     Ok(row.map(|row| playback_state_contract_from_row(context, &row)))
 }
@@ -1517,18 +1654,67 @@ impl ManualWatchStateAction {
     }
 }
 
+async fn require_watch_item(
+    state: &AppState,
+    access: &Access,
+    item_type: &str,
+    item_id: &str,
+) -> ApiResult<()> {
+    match item_type.trim().to_ascii_lowercase().as_str() {
+        "episode" => access.require_episode(&state.db_pool, item_id).await,
+        "movie" => access.require_title(&state.db_pool, "movie", item_id).await,
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn family_mutation_transport(
+    state: &AppState,
+    principal: &CurrentPrincipal,
+    headers: &HeaderMap,
+    enforced: bool,
+) -> ApiResult<()> {
+    if enforced {
+        super::marketplace::validate_mutation_transport(
+            &state.auth_service,
+            principal.transport,
+            principal.account_session_id,
+            principal.csrf_revision,
+            headers,
+        )?;
+    }
+    Ok(())
+}
+
 async fn apply_manual_watch_state_action(
     state: &AppState,
-    user_id: Uuid,
+    principal: &CurrentPrincipal,
+    headers: &HeaderMap,
     item_type: &str,
     item_id: &str,
     action: ManualWatchStateAction,
     request: ManualWatchStateRequest,
 ) -> ApiResult<Json<ManualWatchStateResponse>> {
-    let (context, media_file_id, catalog_duration_seconds) =
+    let access = Access::load(state, principal).await?;
+    family_mutation_transport(state, principal, headers, access.enforces_family())?;
+    require_watch_item(state, &access, item_type, item_id).await?;
+    let binding = Binding::capture(state, principal, &access).await?;
+    let owner = WatchOwner::from_access(principal, &access);
+    let (context, mut media_file_id, catalog_duration_seconds) =
         resolve_manual_watch_state_context(state, item_type, item_id).await?;
+    if access.is_scoped() {
+        if let Some(id) = media_file_id.as_deref() {
+            match access
+                .require_file(&state.db_pool, &context.item_type, &context.item_id, id)
+                .await
+            {
+                Ok(()) => {}
+                Err(ApiError::NotFound(_) | ApiError::Forbidden(_)) => media_file_id = None,
+                Err(error) => return Err(error),
+            }
+        }
+    }
     let request_duration_seconds = validated_progress_duration(request.duration_seconds)?;
-    let previous_state = load_user_media_state(state, user_id, &context).await?;
+    let previous_state = load_watch_state(state, owner, &context).await?;
     let previous_watched = previous_state
         .as_ref()
         .map(|state| state.watched)
@@ -1555,51 +1741,64 @@ async fn apply_manual_watch_state_action(
         })
         .or(catalog_duration_seconds);
 
-    sqlx::query::<sqlx::Any>(
-        "INSERT INTO user_media_state (
-             user_id, item_type, item_id, media_file_id, series_id, season_id,
+    let mut tx = state
+        .db_pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    if let Some(binding) = binding {
+        binding.lock(&mut tx).await?;
+    }
+    let sql = format!(
+        "INSERT INTO {table} (
+             {key}, item_type, item_id, media_file_id, series_id, season_id,
              resume_seconds, duration_seconds, watched, watched_at, play_count,
              last_played_at, last_session_id, state_source, updated_at, created_at
          )
          VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8 != 0, $9, $10, CURRENT_TIMESTAMP, NULL, 'manual',
                  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-         ON CONFLICT(user_id, item_type, item_id) DO UPDATE SET
-             media_file_id = COALESCE(excluded.media_file_id, user_media_state.media_file_id),
-             series_id = COALESCE(excluded.series_id, user_media_state.series_id),
-             season_id = COALESCE(excluded.season_id, user_media_state.season_id),
+         ON CONFLICT({key}, item_type, item_id) DO UPDATE SET
+             media_file_id = COALESCE(excluded.media_file_id, {table}.media_file_id),
+             series_id = COALESCE(excluded.series_id, {table}.series_id),
+             season_id = COALESCE(excluded.season_id, {table}.season_id),
              resume_seconds = 0,
-             duration_seconds = COALESCE(excluded.duration_seconds, user_media_state.duration_seconds),
+             duration_seconds = COALESCE(excluded.duration_seconds, {table}.duration_seconds),
              watched = excluded.watched,
              watched_at = CASE
-                 WHEN excluded.watched THEN COALESCE(user_media_state.watched_at, excluded.watched_at, CURRENT_TIMESTAMP)
+                 WHEN excluded.watched THEN COALESCE({table}.watched_at, excluded.watched_at, CURRENT_TIMESTAMP)
                  ELSE NULL
              END,
              play_count = CASE
-                 WHEN NOT user_media_state.watched AND excluded.watched THEN user_media_state.play_count + 1
-                 ELSE user_media_state.play_count
+                 WHEN NOT {table}.watched AND excluded.watched THEN {table}.play_count + 1
+                 ELSE {table}.play_count
              END,
              last_played_at = CURRENT_TIMESTAMP,
              last_session_id = NULL,
              state_source = 'manual',
              updated_at = CURRENT_TIMESTAMP",
-    )
-    .bind(user_id.to_string())
-    .bind(&context.item_type)
-    .bind(&context.item_id)
-    .bind(media_file_id)
-    .bind(&context.series_id)
-    .bind(&context.season_id)
-    .bind(duration_seconds)
-    .bind(watched_i64)
-    .bind(watched_at)
-    .bind(insert_play_count)
-    .execute(&state.db_pool)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+        table = owner.table(), key = owner.column(),
+    );
+    sqlx::query(&sql)
+        .bind(owner.key())
+        .bind(&context.item_type)
+        .bind(&context.item_id)
+        .bind(media_file_id)
+        .bind(&context.series_id)
+        .bind(&context.season_id)
+        .bind(duration_seconds)
+        .bind(watched_i64)
+        .bind(watched_at)
+        .bind(insert_play_count)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
 
+    tx.commit()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
     record_user_media_state_transition(&context.item_type, transition, "manual");
 
-    let playback_state = load_user_media_state(state, user_id, &context)
+    let playback_state = load_watch_state(state, owner, &context)
         .await?
         .ok_or_else(|| ApiError::internal("failed to persist manual playback state"))?;
 
@@ -1788,10 +1987,10 @@ fn media_state_transition(
 
 async fn load_resume_seconds(
     state: &AppState,
-    user_id: Uuid,
+    owner: WatchOwner,
     context: &PlaybackItemContext,
 ) -> ApiResult<Option<f64>> {
-    Ok(load_user_media_state(state, user_id, context)
+    Ok(load_watch_state(state, owner, context)
         .await?
         .filter(|state| !state.watched && state.resume_seconds >= 30.0)
         .map(|state| state.resume_seconds))
@@ -1799,21 +1998,14 @@ async fn load_resume_seconds(
 
 async fn apply_playback_progress_update(
     state: &AppState,
-    user_id: Uuid,
+    owner: WatchOwner,
+    binding: Option<Binding>,
     session_id: &str,
     media_file_id: &str,
     context: &PlaybackItemContext,
     input: ProgressProjectionInput<'_>,
 ) -> ApiResult<PlaybackStateContract> {
-    update_session_progress(
-        state,
-        session_id,
-        input.position_seconds,
-        input.duration_seconds,
-    )
-    .await?;
-
-    let previous_state = load_user_media_state(state, user_id, context).await?;
+    let previous_state = load_watch_state(state, owner, context).await?;
     let previous_watched = previous_state
         .as_ref()
         .map(|state| state.watched)
@@ -1828,58 +2020,74 @@ async fn apply_playback_progress_update(
     let watched_at = watched.then(|| chrono::Utc::now().to_rfc3339());
     let play_count = if watched { 1_i64 } else { 0_i64 };
 
-    sqlx::query::<sqlx::Any>(
-        "INSERT INTO user_media_state (
-             user_id, item_type, item_id, media_file_id, series_id, season_id,
+    let mut tx = state
+        .db_pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    if let Some(binding) = binding {
+        binding.lock(&mut tx).await?;
+    }
+    write_session_progress(
+        &mut *tx,
+        session_id,
+        input.position_seconds,
+        input.duration_seconds,
+    )
+    .await?;
+    let sql = format!(
+        "INSERT INTO {table} (
+             {key}, item_type, item_id, media_file_id, series_id, season_id,
              resume_seconds, duration_seconds, watched, watched_at, play_count,
              last_played_at, last_session_id, state_source, updated_at, created_at
          )
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9 != 0, $10, $11, CURRENT_TIMESTAMP, $12, 'playback',
                  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-         ON CONFLICT(user_id, item_type, item_id) DO UPDATE SET
+         ON CONFLICT({key}, item_type, item_id) DO UPDATE SET
              media_file_id = excluded.media_file_id,
-             series_id = COALESCE(excluded.series_id, user_media_state.series_id),
-             season_id = COALESCE(excluded.season_id, user_media_state.season_id),
+             series_id = COALESCE(excluded.series_id, {table}.series_id),
+             season_id = COALESCE(excluded.season_id, {table}.season_id),
              resume_seconds = excluded.resume_seconds,
-             duration_seconds = COALESCE(excluded.duration_seconds, user_media_state.duration_seconds),
+             duration_seconds = COALESCE(excluded.duration_seconds, {table}.duration_seconds),
              watched = excluded.watched,
              watched_at = CASE
-                 WHEN excluded.watched THEN COALESCE(user_media_state.watched_at, excluded.watched_at, CURRENT_TIMESTAMP)
+                 WHEN excluded.watched THEN COALESCE({table}.watched_at, excluded.watched_at, CURRENT_TIMESTAMP)
                  ELSE NULL
              END,
              play_count = CASE
-                 WHEN NOT user_media_state.watched AND excluded.watched THEN user_media_state.play_count + 1
-                 ELSE user_media_state.play_count
+                 WHEN NOT {table}.watched AND excluded.watched THEN {table}.play_count + 1
+                 ELSE {table}.play_count
              END,
              last_played_at = CURRENT_TIMESTAMP,
              last_session_id = excluded.last_session_id,
              state_source = 'playback',
              updated_at = CURRENT_TIMESTAMP",
-    )
-    .bind(user_id.to_string())
-    .bind(&context.item_type)
-    .bind(&context.item_id)
-    .bind(media_file_id)
-    .bind(&context.series_id)
-    .bind(&context.season_id)
-    .bind(resume_seconds)
-    .bind(input.duration_seconds)
-    .bind(watched_i64)
-    .bind(watched_at)
-    .bind(play_count)
-    .bind(session_id)
-    .execute(&state.db_pool)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+        table = owner.table(), key = owner.column(),
+    );
+    sqlx::query(&sql)
+        .bind(owner.key())
+        .bind(&context.item_type)
+        .bind(&context.item_id)
+        .bind(media_file_id)
+        .bind(&context.series_id)
+        .bind(&context.season_id)
+        .bind(resume_seconds)
+        .bind(input.duration_seconds)
+        .bind(watched_i64)
+        .bind(watched_at)
+        .bind(play_count)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
 
     if should_record_progress_event(input.event_type) {
-        insert_progress_event(state, user_id, session_id, media_file_id, context, input).await?;
+        insert_progress_event(&mut *tx, owner, session_id, media_file_id, context, input).await?;
     }
-    record_autoplay_watch_progress(state, user_id, session_id, context, input).await?;
     if !previous_watched && watched {
         insert_progress_event(
-            state,
-            user_id,
+            &mut *tx,
+            owner,
             session_id,
             media_file_id,
             context,
@@ -1890,10 +2098,14 @@ async fn apply_playback_progress_update(
         )
         .await?;
     }
+    tx.commit()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    record_autoplay_watch_progress(state, owner, binding, session_id, context, input).await?;
     record_playback_progress_update(input.event_type, "ok");
     record_user_media_state_transition(&context.item_type, transition, "playback");
 
-    load_user_media_state(state, user_id, context)
+    load_watch_state(state, owner, context)
         .await?
         .ok_or_else(|| ApiError::internal("failed to persist playback state"))
 }
@@ -1913,26 +2125,44 @@ async fn update_session_progress(
     position_seconds: f64,
     duration_seconds: Option<i32>,
 ) -> ApiResult<()> {
-    sqlx::query::<sqlx::Any>(
+    write_session_progress(
+        &state.db_pool,
+        session_id,
+        position_seconds,
+        duration_seconds,
+    )
+    .await
+}
+
+async fn write_session_progress<'a>(
+    executor: impl sqlx::Executor<'a, Database = sqlx::Any>,
+    session_id: &str,
+    position_seconds: f64,
+    duration_seconds: Option<i32>,
+) -> ApiResult<()> {
+    let result = sqlx::query::<sqlx::Any>(
         "UPDATE playback_sessions
          SET logical_position_seconds = $1,
              duration_seconds = COALESCE($2, duration_seconds),
              last_progress_at = CURRENT_TIMESTAMP,
              updated_at = CURRENT_TIMESTAMP
-         WHERE id = $3",
+         WHERE id = $3 AND state = 'active'",
     )
     .bind(position_seconds)
     .bind(duration_seconds)
     .bind(session_id)
-    .execute(&state.db_pool)
+    .execute(executor)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
+    if result.rows_affected() != 1 {
+        return Err(ApiError::unauthorized("invalid session"));
+    }
     Ok(())
 }
 
-async fn insert_progress_event(
-    state: &AppState,
-    user_id: Uuid,
+async fn insert_progress_event<'a>(
+    executor: impl sqlx::Executor<'a, Database = sqlx::Any>,
+    owner: WatchOwner,
     session_id: &str,
     media_file_id: &str,
     context: &PlaybackItemContext,
@@ -1941,13 +2171,13 @@ async fn insert_progress_event(
     sqlx::query::<sqlx::Any>(
         "INSERT INTO playback_progress_events (
              id, session_id, user_id, item_type, item_id, media_file_id,
-             event_type, position_seconds, duration_seconds, paused, client_reported_at
+             event_type, position_seconds, duration_seconds, paused, client_reported_at, profile_id
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10 != 0, $11)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10 != 0, $11, $12)",
     )
     .bind(Uuid::new_v4().to_string())
     .bind(session_id)
-    .bind(user_id.to_string())
+    .bind(owner.user_id.to_string())
     .bind(&context.item_type)
     .bind(&context.item_id)
     .bind(media_file_id)
@@ -1956,7 +2186,8 @@ async fn insert_progress_event(
     .bind(input.duration_seconds)
     .bind(if input.paused { 1_i64 } else { 0_i64 })
     .bind(input.client_reported_at)
-    .execute(&state.db_pool)
+    .bind(owner.profile_id.map(|id| id.to_string()))
+    .execute(executor)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(())
@@ -2128,6 +2359,14 @@ fn media_segment_contract_from_row(row: &AnyRow) -> MediaSegmentContract {
     }
 }
 
+fn playback_segment_visible(
+    segment: &mut MediaSegmentContract,
+    context: Option<&PlaybackItemContext>,
+) -> bool {
+    segment.metadata = None;
+    context.is_some_and(|item| segment.item_type == item.item_type && segment.item_id == item.item_id)
+}
+
 #[derive(Debug, Clone)]
 struct EpisodePlaybackChoice {
     episode_id: String,
@@ -2196,9 +2435,15 @@ impl EpisodePlaybackCandidate {
 async fn select_series_episode_for_playback(
     state: &AppState,
     series_id: &str,
-    user_id: Uuid,
+    owner: WatchOwner,
+    access: &Access,
 ) -> ApiResult<Option<EpisodePlaybackChoice>> {
-    let rows = sqlx::query(
+    let mut arguments = vec![owner.key(), series_id.to_string()];
+    let predicate = access.episode_sql("e.id", Some("mf.id"), None, None, |value| {
+        arguments.push(value);
+        format!("${}", arguments.len())
+    });
+    let sql = format!(
         "SELECT
              e.id,
              e.season_number,
@@ -2211,20 +2456,25 @@ async fn select_series_episode_for_playback(
          FROM episodes e
          JOIN episode_files ef ON ef.episode_id = e.id
          JOIN media_files mf ON mf.id = ef.media_file_id
-         LEFT JOIN user_media_state ums
-           ON ums.user_id = $1 AND ums.item_type = 'episode' AND ums.item_id = e.id
-         WHERE e.series_id = $2 AND mf.scan_state = 'ok'
+         LEFT JOIN {table} ums
+           ON ums.{key} = $1 AND ums.item_type = 'episode' AND ums.item_id = e.id
+         WHERE e.series_id = $2 AND mf.scan_state = 'ok' AND ({predicate})
          GROUP BY e.id, e.season_number, e.episode_number, e.absolute_episode_number,
                   ums.resume_seconds, ums.duration_seconds, ums.last_played_at, ums.watched
          ORDER BY e.season_number ASC,
                   COALESCE(e.absolute_episode_number, e.episode_number) ASC,
                   e.episode_number ASC",
-    )
-    .bind(user_id.to_string())
-    .bind(series_id)
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+        table = owner.table(),
+        key = owner.column(),
+    );
+    let mut query = sqlx::query(&sql);
+    for argument in &arguments {
+        query = query.bind(argument);
+    }
+    let rows = query
+        .fetch_all(&state.db_pool)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let mut candidates = Vec::with_capacity(rows.len());
     for row in rows {
@@ -2275,7 +2525,8 @@ async fn select_series_episode_for_playback(
 
 async fn compute_up_next_metadata(
     state: &AppState,
-    user_id: Uuid,
+    owner: WatchOwner,
+    access: &Access,
     context: Option<&PlaybackItemContext>,
     duration_seconds: Option<i32>,
     preferences: &PlaybackInteractionPreferences,
@@ -2290,7 +2541,12 @@ async fn compute_up_next_metadata(
         return Ok(None);
     };
 
-    let rows = sqlx::query(
+    let mut arguments = vec![owner.key(), series_id.to_string()];
+    let predicate = access.episode_sql("e.id", Some("mf.id"), None, None, |value| {
+        arguments.push(value);
+        format!("${}", arguments.len())
+    });
+    let sql = format!(
         "SELECT
              e.id,
              e.series_id,
@@ -2304,20 +2560,25 @@ async fn compute_up_next_metadata(
          FROM episodes e
          JOIN episode_files ef ON ef.episode_id = e.id
          JOIN media_files mf ON mf.id = ef.media_file_id
-         LEFT JOIN user_media_state ums
-           ON ums.user_id = $1 AND ums.item_type = 'episode' AND ums.item_id = e.id
-         WHERE e.series_id = $2 AND mf.scan_state = 'ok'
+         LEFT JOIN {table} ums
+           ON ums.{key} = $1 AND ums.item_type = 'episode' AND ums.item_id = e.id
+         WHERE e.series_id = $2 AND mf.scan_state = 'ok' AND ({predicate})
          GROUP BY e.id, e.series_id, e.season_id, e.title, e.season_number,
                   e.episode_number, e.absolute_episode_number, ums.watched
          ORDER BY e.season_number ASC,
                   COALESCE(e.absolute_episode_number, e.episode_number) ASC,
                   e.episode_number ASC",
-    )
-    .bind(user_id.to_string())
-    .bind(series_id)
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+        table = owner.table(),
+        key = owner.column(),
+    );
+    let mut query = sqlx::query(&sql);
+    for argument in &arguments {
+        query = query.bind(argument);
+    }
+    let rows = query
+        .fetch_all(&state.db_pool)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let mut candidates = Vec::with_capacity(rows.len());
     for row in rows {
@@ -2362,7 +2623,14 @@ async fn compute_up_next_metadata(
         .filter(|duration| *duration > 0)
         .map(|duration| (duration - 30).max(0))
         .unwrap_or(0);
-    let autoplay = compute_autoplay_policy_metadata(state, user_id, series_id, preferences).await?;
+    let mut autoplay = compute_autoplay_policy_metadata(state, owner, series_id, preferences).await?;
+    if access.is_scoped()
+        && autoplay["last_episode_id"].as_str().is_some_and(|id| {
+            !candidates.iter().any(|candidate| candidate.episode_id == id)
+        })
+    {
+        autoplay["last_episode_id"] = Value::Null;
+    }
     let autoplay_allowed = autoplay
         .get("allowed")
         .and_then(Value::as_bool)
@@ -2400,11 +2668,11 @@ async fn compute_up_next_metadata(
 
 async fn compute_autoplay_policy_metadata(
     state: &AppState,
-    user_id: Uuid,
+    owner: WatchOwner,
     series_id: &str,
     preferences: &PlaybackInteractionPreferences,
 ) -> ApiResult<Value> {
-    let session = load_active_autoplay_session(state, user_id, series_id).await?;
+    let session = load_active_autoplay_session(state, owner, series_id).await?;
     let consecutive_count = session
         .as_ref()
         .map(|session| session.consecutive_count)
@@ -2461,7 +2729,8 @@ async fn compute_autoplay_policy_metadata(
 
 async fn record_autoplay_interaction(
     state: &AppState,
-    user_id: Uuid,
+    owner: WatchOwner,
+    binding: Option<Binding>,
     context: &PlaybackItemContext,
     event_type: &str,
 ) -> ApiResult<()> {
@@ -2473,16 +2742,17 @@ async fn record_autoplay_interaction(
     };
     match event_type {
         "autoplay_next" => {
-            record_autoplay_transition(state, user_id, series_id, &context.item_id).await
+            record_autoplay_transition(state, owner, binding, series_id, &context.item_id).await
         }
         "play_next" => {
-            cancel_active_autoplay_sessions(state, user_id, series_id, "play_next").await
+            cancel_active_autoplay_sessions(state, owner, binding, series_id, "play_next").await
         }
         "autoplay_cancelled" => {
-            cancel_active_autoplay_sessions(state, user_id, series_id, "autoplay_cancelled").await
+            cancel_active_autoplay_sessions(state, owner, binding, series_id, "autoplay_cancelled")
+                .await
         }
         "ended" | "stopped" | "error" => {
-            cancel_active_autoplay_sessions(state, user_id, series_id, "session_end").await
+            cancel_active_autoplay_sessions(state, owner, binding, series_id, "session_end").await
         }
         _ => Ok(()),
     }
@@ -2490,7 +2760,8 @@ async fn record_autoplay_interaction(
 
 async fn record_autoplay_watch_progress(
     state: &AppState,
-    user_id: Uuid,
+    owner: WatchOwner,
+    binding: Option<Binding>,
     session_id: &str,
     context: &PlaybackItemContext,
     input: ProgressProjectionInput<'_>,
@@ -2501,7 +2772,7 @@ async fn record_autoplay_watch_progress(
     let Some(series_id) = context.series_id.as_deref() else {
         return Ok(());
     };
-    let Some(session) = load_active_autoplay_session(state, user_id, series_id).await? else {
+    let Some(session) = load_active_autoplay_session(state, owner, series_id).await? else {
         return Ok(());
     };
 
@@ -2521,6 +2792,14 @@ async fn record_autoplay_watch_progress(
     };
     delta_seconds = delta_seconds.min(120.0);
 
+    let mut tx = state
+        .db_pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    if let Some(binding) = binding {
+        binding.lock(&mut tx).await?;
+    }
     sqlx::query::<sqlx::Any>(
         "UPDATE user_autoplay_sessions
          SET elapsed_autoplay_seconds = elapsed_autoplay_seconds + $1,
@@ -2533,9 +2812,12 @@ async fn record_autoplay_watch_progress(
     .bind(session_id)
     .bind(bounded_position)
     .bind(session.id)
-    .execute(&state.db_pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
 
     Ok(())
 }
@@ -2549,11 +2831,21 @@ fn autoplay_progress_event_counts_elapsed(event_type: &str) -> bool {
 
 async fn record_autoplay_transition(
     state: &AppState,
-    user_id: Uuid,
+    owner: WatchOwner,
+    binding: Option<Binding>,
     series_id: &str,
     last_episode_id: &str,
 ) -> ApiResult<()> {
-    if let Some(session) = load_active_autoplay_session(state, user_id, series_id).await? {
+    let session = load_active_autoplay_session(state, owner, series_id).await?;
+    let mut tx = state
+        .db_pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    if let Some(binding) = binding {
+        binding.lock(&mut tx).await?;
+    }
+    if let Some(session) = session {
         sqlx::query::<sqlx::Any>(
             "UPDATE user_autoplay_sessions
              SET last_episode_id = $1,
@@ -2565,7 +2857,7 @@ async fn record_autoplay_transition(
         )
         .bind(last_episode_id)
         .bind(session.id)
-        .execute(&state.db_pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
         record_autoplay_transition_metric("ok", "autoplay_next_advanced");
@@ -2573,39 +2865,57 @@ async fn record_autoplay_transition(
         sqlx::query::<sqlx::Any>(
             "INSERT INTO user_autoplay_sessions (
                  id, user_id, series_id, started_at, last_episode_id,
-                 consecutive_count, elapsed_autoplay_seconds, canceled, updated_at
+                 consecutive_count, elapsed_autoplay_seconds, canceled, updated_at, profile_id
              )
-             VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, 1, 0, FALSE, CURRENT_TIMESTAMP)",
+             VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, 1, 0, FALSE, CURRENT_TIMESTAMP, $5)",
         )
         .bind(Uuid::new_v4().to_string())
-        .bind(user_id.to_string())
+        .bind(owner.user_id.to_string())
         .bind(series_id)
         .bind(last_episode_id)
-        .execute(&state.db_pool)
+        .bind(owner.profile_id.map(|id| id.to_string()))
+        .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
         record_autoplay_transition_metric("ok", "autoplay_next_created");
     }
+    tx.commit()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
     Ok(())
 }
 
 async fn cancel_active_autoplay_sessions(
     state: &AppState,
-    user_id: Uuid,
+    owner: WatchOwner,
+    binding: Option<Binding>,
     series_id: &str,
     reason: &str,
 ) -> ApiResult<()> {
+    let mut tx = state
+        .db_pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    if let Some(binding) = binding {
+        binding.lock(&mut tx).await?;
+    }
     let result = sqlx::query::<sqlx::Any>(
         "UPDATE user_autoplay_sessions
          SET canceled = TRUE,
              updated_at = CURRENT_TIMESTAMP
-         WHERE user_id = $1 AND series_id = $2 AND canceled = FALSE",
+         WHERE user_id = $1 AND series_id = $2 AND canceled = FALSE
+           AND ((CAST($3 AS TEXT) IS NULL AND profile_id IS NULL) OR profile_id=$3)",
     )
-    .bind(user_id.to_string())
+    .bind(owner.user_id.to_string())
     .bind(series_id)
-    .execute(&state.db_pool)
+    .bind(owner.profile_id.map(|id| id.to_string()))
+    .execute(&mut *tx)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
     if result.rows_affected() > 0 {
         record_autoplay_transition_metric("ok", reason);
     }
@@ -2620,7 +2930,7 @@ fn record_autoplay_transition_metric(result: &str, reason: &str) {
 
 async fn load_active_autoplay_session(
     state: &AppState,
-    user_id: Uuid,
+    owner: WatchOwner,
     series_id: &str,
 ) -> ApiResult<Option<AutoplaySessionState>> {
     let row = sqlx::query(
@@ -2634,11 +2944,13 @@ async fn load_active_autoplay_session(
              CAST(updated_at AS TEXT) AS updated_at
          FROM user_autoplay_sessions
          WHERE user_id = $1 AND series_id = $2 AND canceled = FALSE
+           AND ((CAST($3 AS TEXT) IS NULL AND profile_id IS NULL) OR profile_id=$3)
          ORDER BY updated_at DESC
          LIMIT 1",
     )
-    .bind(user_id.to_string())
+    .bind(owner.user_id.to_string())
     .bind(series_id)
+    .bind(owner.profile_id.map(|id| id.to_string()))
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -2654,7 +2966,6 @@ async fn load_active_autoplay_session(
         Utc::now().signed_duration_since(updated_at).num_seconds()
             > AUTOPLAY_SESSION_IDLE_TIMEOUT_SECONDS
     }) {
-        cancel_active_autoplay_sessions(state, user_id, series_id, "idle_timeout").await?;
         return Ok(None);
     }
 
@@ -4181,7 +4492,7 @@ struct PlaybackCapacityViolation {
 
 async fn enforce_playback_capacity_before_start(
     state: &AppState,
-    user: &CurrentUser,
+    user: &CurrentPrincipal,
     playback_plan: &PlaybackPlan,
     client_kind: &str,
     network_kind: &str,
@@ -4322,7 +4633,7 @@ async fn active_share_playback_session_count(state: &AppState, share_id: &str) -
 
 async fn playback_capacity_snapshot(
     state: &AppState,
-    user: &CurrentUser,
+    user: &CurrentPrincipal,
 ) -> ApiResult<PlaybackCapacitySnapshot> {
     let user_id = user.user_id.to_string();
     let rows = sqlx::query::<sqlx::Any>(
@@ -5142,7 +5453,25 @@ async fn media_interactions_diagnostics_for_session(
         .and_then(|value| Uuid::parse_str(&value).ok());
     let context = load_session_item_context(state, session_id, media_file_id).await?;
     let playback_state = match (user_id, context.as_ref()) {
-        (Some(user_id), Some(context)) => load_user_media_state(state, user_id, context).await?,
+        (Some(user_id), Some(context)) => {
+            let profile_id = (session.try_get::<&str, _>("profile_type").ok() == Some("managed"))
+                .then(|| {
+                    session
+                        .try_get::<&str, _>("profile_id")
+                        .ok()
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                })
+                .flatten();
+            load_watch_state(
+                state,
+                WatchOwner {
+                    user_id,
+                    profile_id,
+                },
+                context,
+            )
+            .await?
+        }
         _ => None,
     };
     let active_segments = load_active_media_segments(state, media_file_id).await?;
@@ -5830,6 +6159,14 @@ fn source_unreadable_error(path: &str, detail: String) -> ApiError {
     )
 }
 
+fn delivery_source_error(access: &Access, path: &str, detail: String) -> ApiError {
+    if access.is_scoped() {
+        ApiError::not_found("media source is not readable")
+    } else {
+        source_unreadable_error(path, detail)
+    }
+}
+
 fn normalize_codec_token(value: String) -> String {
     value.trim().to_ascii_lowercase()
 }
@@ -6205,7 +6542,7 @@ pub async fn stream_direct(
     Query(params): Query<StreamQuery>,
     method: Method,
     headers: HeaderMap,
-    user: CurrentUser,
+    user: CurrentPrincipal,
 ) -> ApiResult<Response> {
     let session_id = params
         .sid
@@ -6215,7 +6552,7 @@ pub async fn stream_direct(
         .session
         .as_deref()
         .ok_or_else(|| ApiError::unauthorized("session token required"))?;
-    let session_row = get_session_with_token(
+    let (session_row, access, binding) = get_session_with_token(
         &state,
         &user,
         session_id,
@@ -6249,11 +6586,11 @@ pub async fn stream_direct(
 
     let mut file = File::open(&path)
         .await
-        .map_err(|err| source_unreadable_error(&path, err.to_string()))?;
+        .map_err(|err| delivery_source_error(&access, &path, err.to_string()))?;
     let meta = file
         .metadata()
         .await
-        .map_err(|err| source_unreadable_error(&path, err.to_string()))?;
+        .map_err(|err| delivery_source_error(&access, &path, err.to_string()))?;
     let file_len = meta.len();
     let modified = meta.modified().ok();
     let content_type = content_type_for(&path, container.as_deref());
@@ -6262,7 +6599,7 @@ pub async fn stream_direct(
     record_direct_stream_range_status(&direct_response, &method, "direct_file");
     touch_playback_session(&state, session_id, PlaybackActivityKind::DirectRead).await?;
 
-    let body = match direct_response.body {
+    let mut body = match direct_response.body {
         DirectFileBody::Empty => Body::empty(),
         DirectFileBody::Full => direct_file_body(
             file,
@@ -6290,7 +6627,15 @@ pub async fn stream_direct(
         DirectFileBody::Error(body) => Body::from(body),
     };
 
-    Ok((direct_response.status, direct_response.headers, body).into_response())
+    let mut response_headers = direct_response.headers;
+    if binding.is_some() {
+        body = family_scope::guard_body(state, &user, session_id.to_string(), body);
+        response_headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+    }
+    Ok((direct_response.status, response_headers, body).into_response())
 }
 
 pub async fn stream_subtitle(
@@ -6299,7 +6644,7 @@ pub async fn stream_subtitle(
     Query(params): Query<StreamQuery>,
     method: Method,
     headers: HeaderMap,
-    user: CurrentUser,
+    user: CurrentPrincipal,
 ) -> ApiResult<Response> {
     let session_id = params
         .sid
@@ -6309,7 +6654,7 @@ pub async fn stream_subtitle(
         .session
         .as_deref()
         .ok_or_else(|| ApiError::unauthorized("session token required"))?;
-    let session_row = get_session_with_token(
+    let (session_row, access, binding) = get_session_with_token(
         &state,
         &user,
         session_id,
@@ -6345,14 +6690,22 @@ pub async fn stream_subtitle(
 
     let subtitle_path: String = subtitle_row.get("path");
     let media_path: String = subtitle_row.get("media_path");
-    let subtitle_path = canonical_sidecar_subtitle_path(&media_path, &subtitle_path).await?;
+    let subtitle_path = canonical_sidecar_subtitle_path(&media_path, &subtitle_path)
+        .await
+        .map_err(|error| {
+            if access.is_scoped() {
+                ApiError::not_found("subtitle not found")
+            } else {
+                error
+            }
+        })?;
     let format: Option<String> = subtitle_row.try_get("format").ok();
 
     let mut file = File::open(&subtitle_path).await.map_err(|err| {
-        source_unreadable_error(&subtitle_path.to_string_lossy(), err.to_string())
+        delivery_source_error(&access, &subtitle_path.to_string_lossy(), err.to_string())
     })?;
     let meta = file.metadata().await.map_err(|err| {
-        source_unreadable_error(&subtitle_path.to_string_lossy(), err.to_string())
+        delivery_source_error(&access, &subtitle_path.to_string_lossy(), err.to_string())
     })?;
     let file_len = meta.len();
     let modified = meta.modified().ok();
@@ -6362,7 +6715,7 @@ pub async fn stream_subtitle(
     record_direct_stream_range_status(&direct_response, &method, "direct_subtitle");
     touch_playback_session(&state, session_id, PlaybackActivityKind::DirectSubtitleRead).await?;
 
-    let body = match direct_response.body {
+    let mut body = match direct_response.body {
         DirectFileBody::Empty => Body::empty(),
         DirectFileBody::Full => direct_file_body(
             file,
@@ -6390,7 +6743,15 @@ pub async fn stream_subtitle(
         DirectFileBody::Error(body) => Body::from(body),
     };
 
-    Ok((direct_response.status, direct_response.headers, body).into_response())
+    let mut response_headers = direct_response.headers;
+    if binding.is_some() {
+        body = family_scope::guard_body(state, &user, session_id.to_string(), body);
+        response_headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+    }
+    Ok((direct_response.status, response_headers, body).into_response())
 }
 
 // Playlist delivery is activity, not a new playback-position report. The
@@ -6412,7 +6773,7 @@ async fn touch_delivered_hls_playlist(
 pub async fn master_playlist(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
     Query(params): Query<StreamQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let session_id = Uuid::parse_str(&id).map_err(|_| ApiError::bad_request("invalid session"))?;
@@ -6420,7 +6781,7 @@ pub async fn master_playlist(
         .session
         .as_deref()
         .ok_or_else(|| ApiError::unauthorized("session token required"))?;
-    let session_row = get_session_with_token(
+    let (session_row, _, binding) = get_session_with_token(
         &state,
         &user,
         &session_id.to_string(),
@@ -6569,12 +6930,21 @@ pub async fn master_playlist(
         .with_label_values(&[hls_mode, hls_delivery, hardware_label.as_str()])
         .observe(hls_start_time.elapsed().as_secs_f64());
 
+    if binding.is_some() {
+        get_session(&state, &user, &id, Some("hls"), true).await?;
+    }
     Ok((
         StatusCode::OK,
-        [(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/vnd.apple.mpegurl"),
-        )],
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/vnd.apple.mpegurl"),
+            ),
+            (
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            ),
+        ],
         playlist_body,
     ))
 }
@@ -6582,9 +6952,9 @@ pub async fn master_playlist(
 pub async fn serve_segment(
     State(state): State<AppState>,
     AxumPath((id, segment)): AxumPath<(String, String)>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
     Query(params): Query<StreamQuery>,
-) -> ApiResult<impl IntoResponse> {
+) -> ApiResult<Response> {
     let segment_start_time = std::time::Instant::now();
     let session_id = Uuid::parse_str(&id).map_err(|_| ApiError::bad_request("invalid session"))?;
     // Ensure session belongs to user and token matches
@@ -6592,7 +6962,7 @@ pub async fn serve_segment(
         .session
         .as_deref()
         .ok_or_else(|| ApiError::unauthorized("session token required"))?;
-    let session_row = get_session_with_token(
+    let (session_row, _, binding) = get_session_with_token(
         &state,
         &user,
         &session_id.to_string(),
@@ -6665,14 +7035,23 @@ pub async fn serve_segment(
         PLAYBACK_SEGMENT_LATENCY
             .with_label_values(&["ok", artifact_kind])
             .observe(segment_start_time.elapsed().as_secs_f64());
+        if binding.is_some() {
+            get_session(&state, &user, &id, Some("hls"), true).await?;
+        }
         return Ok((
             StatusCode::OK,
-            [(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/vnd.apple.mpegurl"),
-            )],
+            [
+                (
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/vnd.apple.mpegurl"),
+                ),
+                (
+                    axum::http::header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                ),
+            ],
             rewritten.into_bytes(),
-        ));
+        ).into_response());
     }
 
     if artifact.kind == ArtifactKind::SubtitleSegment {
@@ -6691,16 +7070,55 @@ pub async fn serve_segment(
         PLAYBACK_SEGMENT_LATENCY
             .with_label_values(&["ok", artifact_kind])
             .observe(segment_start_time.elapsed().as_secs_f64());
+        if binding.is_some() {
+            get_session(&state, &user, &id, Some("hls"), true).await?;
+        }
         return Ok((
             StatusCode::OK,
-            [(
-                CONTENT_TYPE,
-                HeaderValue::from_static("text/vtt; charset=utf-8"),
-            )],
+            [
+                (
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("text/vtt; charset=utf-8"),
+                ),
+                (
+                    axum::http::header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                ),
+            ],
             adjusted.into_bytes(),
-        ));
+        ).into_response());
     }
 
+    let content_type = match ext.as_str() {
+        "ts" => "video/MP2T",
+        "m4s" => "video/iso.segment",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    };
+    if binding.is_some() {
+        let source = File::open(&path).await
+            .map_err(|_| hls_artifact_missing_error(artifact_kind))?;
+        let length = source.metadata().await
+            .map_err(|_| hls_artifact_missing_error(artifact_kind))?.len();
+        let body = family_scope::guard_body(
+            state,
+            &user,
+            id,
+            Body::from_stream(tokio_util::io::ReaderStream::with_capacity(source, 64 * 1024)),
+        );
+        SEGMENT_SERVED.with_label_values(&["ok"]).inc();
+        PLAYBACK_SEGMENT_LATENCY.with_label_values(&["ok", artifact_kind])
+            .observe(segment_start_time.elapsed().as_secs_f64());
+        return Ok((
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, HeaderValue::from_static(content_type)),
+                (axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+                (axum::http::header::CONTENT_LENGTH, HeaderValue::from(length)),
+            ],
+            body,
+        ).into_response());
+    }
     let data = fs::read(&path).await.map_err(|e| {
         SEGMENT_SERVED.with_label_values(&["error"]).inc();
         PLAYBACK_SEGMENT_LATENCY
@@ -6712,17 +7130,17 @@ pub async fn serve_segment(
     PLAYBACK_SEGMENT_LATENCY
         .with_label_values(&["ok", artifact_kind])
         .observe(segment_start_time.elapsed().as_secs_f64());
-    let content_type = match ext.as_str() {
-        "ts" => "video/MP2T",
-        "m4s" => "video/iso.segment",
-        "mp4" => "video/mp4",
-        _ => "application/octet-stream",
-    };
     Ok((
         StatusCode::OK,
-        [(CONTENT_TYPE, HeaderValue::from_static(content_type))],
+        [
+            (CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            ),
+        ],
         data,
-    ))
+    ).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -6924,12 +7342,12 @@ async fn canonical_artifact_path(artifact: &PlaybackArtifact) -> ApiResult<PathB
 
 async fn get_session(
     state: &AppState,
-    user: &CurrentUser,
+    user: &CurrentPrincipal,
     session_id: &str,
     expected_mode: Option<&str>,
     require_active: bool,
-) -> ApiResult<AnyRow> {
-    let row = sqlx::query("SELECT id, user_id, server_id, media_file_id, mode, state, network_type, logical_position_seconds, duration_seconds, client_capabilities, transcode_state, playback_plan_json, job_state_json, token, CAST(token_expires_at AS TEXT) as token_expires_at, share_id, remote_policy_json, CAST(updated_at AS TEXT) as updated_at FROM playback_sessions WHERE id = $1 LIMIT 1")
+) -> ApiResult<(AnyRow, Access, Option<Binding>)> {
+    let row = sqlx::query("SELECT id, user_id, server_id, media_file_id, mode, state, network_type, logical_position_seconds, duration_seconds, client_capabilities, transcode_state, playback_plan_json, job_state_json, token, CAST(token_expires_at AS TEXT) as token_expires_at, share_id, remote_policy_json, CAST(updated_at AS TEXT) as updated_at, selected_item_type, selected_item_id, account_session_id, home_id, profile_id, capability_revision, profile_selection_revision, (SELECT profile_type FROM profiles WHERE id=playback_sessions.profile_id) AS profile_type FROM playback_sessions WHERE id = $1 LIMIT 1")
         .bind(session_id)
         .fetch_optional(&state.db_pool)
         .await
@@ -6960,7 +7378,8 @@ async fn get_session(
         }
     }
 
-    Ok(row)
+    let (access, binding) = family_scope::validate(state, user, &row).await?;
+    Ok((row, access, binding))
 }
 
 async fn expire_active_playback_session(state: &AppState, session_id: &str) -> ApiResult<()> {
@@ -7202,15 +7621,15 @@ fn hls_artifact_missing_error(artifact_kind: &str) -> ApiError {
 
 async fn get_session_with_token(
     state: &AppState,
-    user: &CurrentUser,
+    user: &CurrentPrincipal,
     session_id: &str,
     expected_mode: Option<&str>,
     token: &str,
-) -> ApiResult<AnyRow> {
-    let row = get_session(state, user, session_id, expected_mode, true).await?;
+) -> ApiResult<(AnyRow, Access, Option<Binding>)> {
+    let (row, access, binding) = get_session(state, user, session_id, expected_mode, true).await?;
     let stored_token: Option<String> = row.try_get("token").ok();
-    if let Some(stored) = stored_token {
-        if stored != token {
+    if stored_token.as_deref() != Some(token) {
+        if stored_token.is_some() || binding.is_some() {
             info!(session = session_id, "session token mismatch");
             return Err(ApiError::unauthorized("invalid session"));
         }
@@ -7225,7 +7644,7 @@ async fn get_session_with_token(
         .await?;
         return Err(ApiError::unauthorized("invalid session"));
     }
-    Ok(row)
+    Ok((row, access, binding))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -8009,9 +8428,9 @@ async fn mark_session_error(
 pub async fn session_detail(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
 ) -> ApiResult<Json<SessionDetailResponse>> {
-    let session = get_session(&state, &user, &id, None, false).await?;
+    let (session, access, _) = get_session(&state, &user, &id, None, false).await?;
     touch_playback_session(&state, &id, PlaybackActivityKind::SessionDetail).await?;
     let transcode_state: Option<serde_json::Value> = session
         .try_get::<String, _>("transcode_state")
@@ -8088,13 +8507,25 @@ pub async fn session_detail(
         remote_policy,
         playback_plan,
         plan_summary,
-        job_snapshot,
+        job_snapshot: if access.is_scoped() {
+            None
+        } else {
+            job_snapshot
+        },
         adaptive_ladder,
         starting_rung,
         active_rung,
-        ffmpeg_log_tail,
-        error_taxonomy,
-        error,
+        ffmpeg_log_tail: if access.is_scoped() {
+            None
+        } else {
+            ffmpeg_log_tail
+        },
+        error_taxonomy: if access.is_scoped() {
+            None
+        } else {
+            error_taxonomy
+        },
+        error: if access.is_scoped() { None } else { error },
         updated_at: session.try_get("updated_at").ok(),
     };
 
@@ -8104,7 +8535,7 @@ pub async fn session_detail(
 pub async fn resume_session(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
 ) -> ApiResult<Json<SessionDetailResponse>> {
     session_detail(State(state), AxumPath(id), user).await
 }
@@ -8112,9 +8543,14 @@ pub async fn resume_session(
 pub async fn session_diagnostics(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
 ) -> ApiResult<Json<PlaybackDiagnosticsBundle>> {
-    let session = get_session(&state, &user, &id, None, false).await?;
+    let (session, access, _) = get_session(&state, &user, &id, None, false).await?;
+    if access.is_scoped() {
+        return Err(ApiError::forbidden(
+            "playback diagnostics require server management",
+        ));
+    }
     touch_playback_session(&state, &id, PlaybackActivityKind::DiagnosticsBundle).await?;
     Ok(Json(
         playback_diagnostics_bundle_from_row(&state, &session).await?,
@@ -8123,14 +8559,24 @@ pub async fn session_diagnostics(
 
 pub async fn playback_admin_sessions(
     State(state): State<AppState>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
 ) -> ApiResult<Json<PlaybackAdminSessionsResponse>> {
+    let access = Access::load(&state, &user).await?;
+    if access.enforces_family() {
+        user.require(Capability::SettingsManage)?;
+        if access.is_scoped() {
+            return Err(ApiError::forbidden(
+                "playback diagnostics require server management",
+            ));
+        }
+    }
     let rows = sqlx::query::<sqlx::Any>(
         "SELECT id, user_id, server_id, media_file_id, mode, state, network_type,
                 logical_position_seconds, duration_seconds, client_capabilities,
                 transcode_state, playback_plan_json, job_state_json, token,
                 CAST(token_expires_at AS TEXT) as token_expires_at,
-                share_id, remote_policy_json, CAST(updated_at AS TEXT) as updated_at
+                share_id, remote_policy_json, CAST(updated_at AS TEXT) as updated_at, profile_id,
+                (SELECT profile_type FROM profiles WHERE id=playback_sessions.profile_id) AS profile_type
          FROM playback_sessions
          WHERE user_id = $1 AND state IN ('active', 'error')
          ORDER BY updated_at DESC
@@ -8155,10 +8601,12 @@ pub async fn playback_admin_sessions(
 pub async fn progress_session(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
+    headers: HeaderMap,
     Json(body): Json<PlaybackProgressRequest>,
 ) -> ApiResult<Json<PlaybackProgressResponse>> {
-    let session = get_session(&state, &user, &id, None, true).await?;
+    let (session, access, binding) = get_session(&state, &user, &id, None, true).await?;
+    family_mutation_transport(&state, &user, &headers, binding.is_some())?;
     let position_seconds = validated_progress_position(body.position_seconds)?;
     let duration_seconds = validated_progress_duration(body.duration_seconds)?.or_else(|| {
         session
@@ -8171,12 +8619,14 @@ pub async fn progress_session(
     let client_reported_at = validated_client_reported_at(body.client_reported_at.as_deref())?;
     let media_file_id: String = session.get("media_file_id");
     let context = load_session_item_context(&state, &id, &media_file_id).await?;
+    let watch_owner = WatchOwner::from_access(&user, &access);
 
     let playback_state = if let Some(context) = context.as_ref() {
         Some(
             apply_playback_progress_update(
                 &state,
-                user.user_id,
+                watch_owner,
+                binding,
                 &id,
                 &media_file_id,
                 context,
@@ -8202,17 +8652,27 @@ pub async fn progress_session(
         "ok",
     );
     if let Some(context) = context.as_ref() {
-        record_autoplay_interaction(&state, user.user_id, context, event_type).await?;
+        record_autoplay_interaction(&state, watch_owner, binding, context, event_type).await?;
     }
 
-    let active_segment =
+    let mut active_segment =
         load_active_segment_at_position(&state, &media_file_id, position_seconds).await?;
-    let playback_preferences = load_or_create_playback_preferences(&state.db_pool, user.user_id)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if access.is_scoped()
+        && active_segment.as_mut().is_some_and(|segment| !playback_segment_visible(segment, context.as_ref()))
+    {
+        active_segment = None;
+    }
+    let playback_preferences = load_or_create_scoped_playback_preferences(
+        &state.db_pool,
+        watch_owner.user_id,
+        watch_owner.profile_id,
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     let up_next = compute_up_next_metadata(
         &state,
-        user.user_id,
+        watch_owner,
+        &access,
         context.as_ref(),
         duration_seconds,
         &playback_preferences,
@@ -8253,9 +8713,9 @@ pub struct SessionPollResponse {
 pub async fn poll_session(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
 ) -> ApiResult<Json<SessionPollResponse>> {
-    let session = get_session(&state, &user, &id, None, false).await?;
+    let (session, access, _) = get_session(&state, &user, &id, None, false).await?;
     touch_playback_session(&state, &id, PlaybackActivityKind::SessionPoll).await?;
     let transcode_state: Option<serde_json::Value> = session
         .try_get::<String, _>("transcode_state")
@@ -8311,13 +8771,25 @@ pub async fn poll_session(
         decision_reasons,
         playback_plan,
         plan_summary,
-        job_snapshot,
+        job_snapshot: if access.is_scoped() {
+            None
+        } else {
+            job_snapshot
+        },
         adaptive_ladder,
         starting_rung,
         active_rung,
-        ffmpeg_log_tail,
-        error_taxonomy,
-        error,
+        ffmpeg_log_tail: if access.is_scoped() {
+            None
+        } else {
+            ffmpeg_log_tail
+        },
+        error_taxonomy: if access.is_scoped() {
+            None
+        } else {
+            error_taxonomy
+        },
+        error: if access.is_scoped() { None } else { error },
     };
 
     Ok(Json(response))
@@ -8326,9 +8798,11 @@ pub async fn poll_session(
 pub async fn heartbeat_session(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
+    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let _ = get_session(&state, &user, &id, None, true).await?;
+    let (_, _, binding) = get_session(&state, &user, &id, None, true).await?;
+    family_mutation_transport(&state, &user, &headers, binding.is_some())?;
     touch_playback_session(&state, &id, PlaybackActivityKind::Heartbeat).await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -8336,13 +8810,22 @@ pub async fn heartbeat_session(
 pub async fn end_session(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
+    headers: HeaderMap,
     body: Option<Json<EndSessionRequest>>,
 ) -> ApiResult<Json<Value>> {
     let session_id =
         Uuid::parse_str(&id).map_err(|_| ApiError::bad_request("invalid session id"))?;
     // Validate ownership.
-    let session = get_session(&state, &user, &id, None, false).await?;
+    let (session, access, binding) = get_session(&state, &user, &id, None, false).await?;
+    family_mutation_transport(&state, &user, &headers, binding.is_some())?;
+    let session_state = session.try_get::<&str, _>("state").unwrap_or_default();
+    if session_state == "ended" {
+        return Ok(Json(
+            serde_json::json!({ "ok": true, "playback_state": null }),
+        ));
+    }
+    let watch_owner = WatchOwner::from_access(&user, &access);
     let media_file_id: String = session.get("media_file_id");
     let mut playback_state = None;
     let context = load_session_item_context(&state, &id, &media_file_id).await?;
@@ -8351,7 +8834,7 @@ pub async fn end_session(
     if let Some(Json(body)) = body {
         event_type =
             validated_progress_event_type(body.event_type.as_deref(), "ended")?.to_string();
-        if let Some(position_seconds) = body.position_seconds {
+        if let Some(position_seconds) = body.position_seconds.filter(|_| session_state == "active") {
             let position_seconds = validated_progress_position(position_seconds)?;
             let duration_seconds =
                 validated_progress_duration(body.duration_seconds)?.or_else(|| {
@@ -8367,7 +8850,8 @@ pub async fn end_session(
                 playback_state = Some(
                     apply_playback_progress_update(
                         &state,
-                        user.user_id,
+                        watch_owner,
+                        binding,
                         &id,
                         &media_file_id,
                         context,
@@ -8388,17 +8872,22 @@ pub async fn end_session(
         }
     }
     if let Some(context) = context.as_ref() {
-        record_autoplay_interaction(&state, user.user_id, context, &event_type).await?;
+        record_autoplay_interaction(&state, watch_owner, binding, context, &event_type).await?;
     }
 
-    state.transcodes.stop_and_remove(session_id).await;
+    let mut tx = state.db_pool.begin().await.map_err(|error| ApiError::internal(error.to_string()))?;
+    if let Some(binding) = binding {
+        binding.lock(&mut tx).await?;
+    }
     sqlx::query::<sqlx::Any>(
         "UPDATE playback_sessions SET state = 'ended', updated_at = CURRENT_TIMESTAMP WHERE id = $1",
     )
     .bind(&id)
-    .execute(&state.db_pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
+    tx.commit().await.map_err(|error| ApiError::internal(error.to_string()))?;
+    state.transcodes.stop_and_remove(session_id).await;
 
     info!(session = %id, "session ended and cleaned up");
     Ok(Json(serde_json::json!({
@@ -8410,12 +8899,14 @@ pub async fn end_session(
 pub async fn seek_transcode(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
+    headers: HeaderMap,
     Json(body): Json<SeekRequest>,
 ) -> ApiResult<Json<Value>> {
     let session_id = Uuid::parse_str(&id).map_err(|_| ApiError::bad_request("invalid session"))?;
-    let session_row =
+    let (session_row, _, binding) =
         get_session(&state, &user, &session_id.to_string(), Some("hls"), true).await?;
+    family_mutation_transport(&state, &user, &headers, binding.is_some())?;
     touch_playback_session(&state, &id, PlaybackActivityKind::Seek).await?;
     let media_file_id: String = session_row.get("media_file_id");
 
@@ -8463,12 +8954,34 @@ pub async fn seek_transcode(
         .with_label_values(&["restart", "unknown", "unknown", hardware_label.as_str()])
         .inc();
 
-    sqlx::query::<sqlx::Any>("UPDATE playback_sessions SET logical_position_seconds = $1, state = 'active', updated_at = CURRENT_TIMESTAMP WHERE id = $2")
-        .bind(body.position_seconds)
-        .bind(&id)
-        .execute(&state.db_pool)
+    let mut tx = state
+        .db_pool
+        .begin()
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    if let Some(binding) = binding {
+        if let Err(error) = binding.lock(&mut tx).await {
+            tx.rollback().await.ok();
+            state.transcodes.stop_and_remove(session_id).await;
+            return Err(error);
+        }
+    }
+    let result = sqlx::query::<sqlx::Any>(
+        "UPDATE playback_sessions SET logical_position_seconds=$1, updated_at=CURRENT_TIMESTAMP
+         WHERE id=$2 AND state='active'",
+    )
+    .bind(body.position_seconds)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    if result.rows_affected() != 1 {
+        state.transcodes.stop_and_remove(session_id).await;
+        return Err(ApiError::unauthorized("invalid session"));
+    }
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }

@@ -410,10 +410,29 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/auth/refresh", post(handlers::auth::refresh))
         .route("/api/v1/auth/logout", post(handlers::auth::logout))
         .route("/api/v1/auth/session", get(handlers::auth::session))
-        .route("/api/v1/profiles", get(handlers::auth::profiles))
+        .route(
+            "/api/v1/profiles",
+            get(handlers::auth::profiles).post(handlers::family::create_profile),
+        )
+        .route(
+            "/api/v1/profiles/:id",
+            patch(handlers::family::update_profile).delete(handlers::family::archive_profile),
+        )
         .route(
             "/api/v1/profiles/:id/select",
             post(handlers::auth::select_profile),
+        )
+        .route("/api/v1/sharing/overview", get(handlers::family::overview))
+        .route("/api/v1/sharing/invites", post(handlers::family::create_invite))
+        .route("/api/v1/sharing/invites/accept", post(handlers::family::accept_invite))
+        .route("/api/v1/sharing/invites/:id", delete(handlers::family::revoke_invite))
+        .route(
+            "/api/v1/sharing/members/:id",
+            patch(handlers::family::update_member).delete(handlers::family::remove_member),
+        )
+        .route(
+            "/api/v1/items/:item_type/:item_id/access-annotations",
+            get(handlers::family_annotations::get).put(handlers::family_annotations::replace),
         )
         .route(
             "/api/v1/auth/reset/start",

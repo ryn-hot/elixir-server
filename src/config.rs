@@ -557,6 +557,9 @@ pub struct AuthConfig {
     /// Who may make an account through `POST /api/v1/auth/signup`.
     #[serde(default)]
     pub signup: SignupMode,
+    /// Enable household onboarding and enforce account and profile catalog access.
+    #[serde(default)]
+    pub family_access_enabled: bool,
 }
 
 /// `first_account` (the default): the first account needs the set-up code the
@@ -586,6 +589,7 @@ impl Default for AuthConfig {
             refresh_token_rotation: true,
             require_recent_auth_seconds: default_require_recent_auth_seconds(),
             signup: SignupMode::default(),
+            family_access_enabled: false,
         }
     }
 }
@@ -611,6 +615,7 @@ impl fmt::Debug for AuthConfig {
                 &self.require_recent_auth_seconds,
             )
             .field("signup", &self.signup)
+            .field("family_access_enabled", &self.family_access_enabled)
             .finish()
     }
 }

@@ -303,6 +303,12 @@ async fn main() -> anyhow::Result<()> {
         state.auth_service.authorization_revocation_notifier(),
         background_shutdown.clone(),
     ));
+    let vod_revocation_task = tokio::spawn(
+        elixir_server::http::handlers::playback::run_family_playback_revocations(
+            state.clone(),
+            background_shutdown.clone(),
+        ),
+    );
     tokio::spawn(start_post_listener_background_tasks(
         state.clone(),
         reconcile_config,
@@ -374,6 +380,11 @@ async fn main() -> anyhow::Result<()> {
         Err(_) => {
             tracing::error!("Live session lifecycle shutdown exceeded its deadline");
         }
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(10), vod_revocation_task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::error!(error = %error, "video revocation task failed during shutdown"),
+        Err(_) => tracing::error!("video revocation shutdown exceeded its deadline"),
     }
     // The managed local model owns a native child process. Stop it before
     // tearing down playback so no worker can outlive the server lifecycle.

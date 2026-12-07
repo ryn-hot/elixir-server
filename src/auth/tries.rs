@@ -116,6 +116,8 @@ pub(crate) struct TryLimiter {
     sign_in: Mutex<SignInTable>,
     reset_codes: Mutex<TryCount>,
     setup_codes: Mutex<TryCount>,
+    family_proofs: Mutex<SignInTable>,
+    invite_codes: Mutex<TryCount>,
 }
 
 /// A try refused: the time still to wait.
@@ -151,6 +153,8 @@ impl TryLimiter {
             sign_in: Mutex::new(SignInTable::default()),
             reset_codes: Mutex::new(TryCount::default()),
             setup_codes: Mutex::new(TryCount::default()),
+            family_proofs: Mutex::new(SignInTable::default()),
+            invite_codes: Mutex::new(TryCount::default()),
         }
     }
 
@@ -160,9 +164,15 @@ impl TryLimiter {
 
     /// Asked before the password is looked at.
     pub(crate) fn admit_sign_in(&self, email: &str) -> Result<(), WaitFirst> {
-        let now = self.clock.now();
-        let key = email_key(email);
-        let mut table = lock(&self.sign_in);
+        Self::admit_key(&self.sign_in, email_key(email), self.clock.now())
+    }
+
+    fn admit_key(
+        table: &Mutex<SignInTable>,
+        key: [u8; 32],
+        now: Duration,
+    ) -> Result<(), WaitFirst> {
+        let mut table = lock(table);
         if let Some(count) = table.by_email.get_mut(&key) {
             return count.admit(now).map_err(WaitFirst);
         }
@@ -200,6 +210,24 @@ impl TryLimiter {
 
     pub(crate) fn setup_code_succeeded(&self) {
         *lock(&self.setup_codes) = TryCount::default();
+    }
+
+    pub(crate) fn admit_family_proof(&self, scope: &str) -> Result<(), WaitFirst> {
+        Self::admit_key(&self.family_proofs, email_key(scope), self.clock.now())
+    }
+
+    pub(crate) fn family_proof_succeeded(&self, scope: &str) {
+        lock(&self.family_proofs).by_email.remove(&email_key(scope));
+    }
+
+    pub(crate) fn admit_invite_code(&self) -> Result<(), WaitFirst> {
+        lock(&self.invite_codes)
+            .admit(self.clock.now())
+            .map_err(WaitFirst)
+    }
+
+    pub(crate) fn invite_code_succeeded(&self) {
+        *lock(&self.invite_codes) = TryCount::default();
     }
 }
 
@@ -239,7 +267,11 @@ mod tests {
         let mut wait = FIRST_WAIT;
         for next in [60, 120, 240, 480, 900, 900, 900] {
             now += wait;
-            assert_eq!(count.admit(now - secs(1)), Err(secs(1)), "a second before the end");
+            assert_eq!(
+                count.admit(now - secs(1)),
+                Err(secs(1)),
+                "a second before the end"
+            );
             assert_eq!(count.admit(now), Ok(()), "the wait is over");
             wait = secs(next);
             assert_eq!(count.admit(now), Err(wait), "the next wait");

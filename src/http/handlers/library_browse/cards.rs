@@ -2,11 +2,12 @@
 //! calling the legacy ensure/repair paths. Each query is bounded to the page's identities.
 use super::super::{
     ArtworkRow, LibraryItemPlaybackStateResponse, LibraryItemResponse, LibraryOwnerResponse,
-    ResolvedManagedLifecycle, artwork_url_disallowed_for_kind, extract_metadata_fields,
-    library_item_playback_progress, library_item_playback_state_from_row, owner_action_label,
-    owner_can_release, project_card_lifecycle, select_primary_artwork,
+    LibraryQuery, ResolvedManagedLifecycle, WatchScope, artwork_url_disallowed_for_kind,
+    extract_metadata_fields, library_item_playback_progress, library_item_playback_state_from_row,
+    owner_action_label, owner_can_release, project_card_lifecycle, select_primary_artwork,
+    title_can_play_sql, visible_file_exists,
 };
-use super::{ApiResult, BrowseCard, internal};
+use super::{Access, ApiResult, BrowseCard, Scope, internal};
 use crate::db::numbered_bind_list;
 use serde_json::Value;
 use sqlx::{AnyPool, Row, any::AnyRow};
@@ -25,11 +26,36 @@ async fn page_rows(pool: &AnyPool, sql: &str, ids: &[&str]) -> ApiResult<Vec<Any
 
 async fn playback(
     pool: &AnyPool,
-    account: &str,
+    watch: &WatchScope,
+    access: &Access,
+    scope: &Scope,
     ids: &[&str],
 ) -> ApiResult<HashMap<Key, LibraryItemPlaybackStateResponse>> {
-    let list = numbered_bind_list(2, ids.len());
-    let sql = format!("WITH states AS (
+    let mut query = LibraryQuery::default();
+    let viewer = query.bind(&watch.identity);
+    let list = ids
+        .iter()
+        .map(|id| query.bind(*id))
+        .collect::<Vec<_>>()
+        .join(",");
+    let play = access.clone().for_play();
+    let resume = |query: &mut LibraryQuery, kind| {
+        if access.is_scoped() {
+            visible_file_exists(
+                &play,
+                query,
+                kind,
+                "watch.item_id",
+                scope.library_id.as_deref(),
+                scope.root_id.as_deref(),
+            )
+        } else {
+            "TRUE".into()
+        }
+    };
+    let movies = resume(&mut query, "movie");
+    let episodes = resume(&mut query, "episode");
+    query.sql = format!("WITH states AS (
         SELECT CASE WHEN item_type='movie' THEN 'movie' ELSE 'series' END AS family,
                CASE WHEN item_type='movie' THEN item_id ELSE series_id END AS card_id,
                item_type,item_id,series_id,season_id,
@@ -41,14 +67,11 @@ async fn playback(
                    PARTITION BY item_type, CASE WHEN item_type='movie' THEN item_id ELSE series_id END
                    ORDER BY COALESCE(last_played_at,updated_at) DESC,updated_at DESC,item_id ASC
                ) AS rn
-        FROM user_media_state WHERE user_id=$1 AND NOT watched AND resume_seconds>0 AND duration_seconds>0
-        AND ((item_type='movie' AND item_id IN ({list})) OR (item_type='episode' AND series_id IN ({list})))
-    ) SELECT * FROM states WHERE rn=1");
-    let mut query = sqlx::query(&sql).bind(account);
-    for id in ids {
-        query = query.bind(*id);
-    }
-    let rows = query.fetch_all(pool).await.map_err(internal)?;
+        FROM {} watch WHERE {}={viewer} AND NOT watched AND resume_seconds>0 AND duration_seconds>0
+          AND ((item_type='movie' AND item_id IN ({list}) AND {movies})
+               OR (item_type='episode' AND series_id IN ({list}) AND {episodes}))
+    ) SELECT * FROM states WHERE rn=1", watch.table, watch.key);
+    let rows = query.fetch(pool).await?;
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -196,7 +219,9 @@ async fn managers(
 
 pub(super) async fn hydrate(
     pool: &AnyPool,
-    account: &str,
+    watch: &WatchScope,
+    access: &Access,
+    scope: &Scope,
     keys: &[Key],
     languages: &[String],
 ) -> ApiResult<Vec<BrowseCard>> {
@@ -204,25 +229,45 @@ pub(super) async fn hydrate(
         return Ok(Vec::new());
     }
     let ids: Vec<_> = keys.iter().map(|(_, id)| id.as_str()).collect();
-    let list = numbered_bind_list(1, ids.len());
-    let sql = format!("SELECT id,'movie' AS kind,title,CAST(year AS BIGINT) AS year,CAST(runtime_seconds AS BIGINT) AS runtime_seconds,
+    let mut query = LibraryQuery::default();
+    let list = ids
+        .iter()
+        .map(|id| query.bind(*id))
+        .collect::<Vec<_>>()
+        .join(",");
+    let can_play = title_can_play_sql(
+        access,
+        &mut query,
+        "card.kind",
+        "card.id",
+        scope.library_id.as_deref(),
+        scope.root_id.as_deref(),
+    );
+    query.sql = format!("WITH cards AS (
+        SELECT id,'movie' AS kind,title,CAST(year AS BIGINT) AS year,CAST(runtime_seconds AS BIGINT) AS runtime_seconds,
         metadata_json,CAST(created_at AS TEXT) AS added_at,CAST(updated_at AS TEXT) AS updated_at FROM movies WHERE id IN ({list})
         UNION ALL SELECT id,library_type AS kind,title,CAST(year AS BIGINT) AS year,CAST(NULL AS BIGINT) AS runtime_seconds,
-        metadata_json,CAST(created_at AS TEXT) AS added_at,CAST(updated_at AS TEXT) AS updated_at FROM series WHERE id IN ({list})");
+        metadata_json,CAST(created_at AS TEXT) AS added_at,CAST(updated_at AS TEXT) AS updated_at FROM series WHERE id IN ({list})
+        )
+        SELECT card.*, CAST(CASE WHEN {can_play} THEN 1 ELSE 0 END AS BIGINT) AS can_play FROM cards card");
     let family = |kind: &str| if kind == "movie" { "movie" } else { "series" };
     let kind_by_family: HashMap<_, _> = keys
         .iter()
         .map(|(kind, id)| ((family(kind).to_owned(), id.clone()), kind.clone()))
         .collect();
-    let mut rows: HashMap<Key, _> = page_rows(pool, &sql, &ids)
+    let mut rows: HashMap<Key, _> = query
+        .fetch(pool)
         .await?
         .into_iter()
         .map(|row| ((row.get("kind"), row.get("id")), row))
         .collect();
     let mut urls = artwork(pool, &ids, &kind_by_family, languages).await?;
-    let mut states = playback(pool, account, &ids).await?;
-    let owners = owners(pool, &ids).await?;
-    let managers = managers(pool, &ids).await?;
+    let mut states = playback(pool, watch, access, scope, &ids).await?;
+    let (owners, managers) = if access.is_scoped() {
+        (HashMap::new(), HashMap::new())
+    } else {
+        (owners(pool, &ids).await?, managers(pool, &ids).await?)
+    };
     let mut items = Vec::with_capacity(keys.len());
     for key in keys {
         // A concurrent deletion may remove a title after its page was selected.
@@ -254,18 +299,25 @@ pub(super) async fn hydrate(
                 runtime_seconds: row
                     .get::<Option<i64>, _>("runtime_seconds")
                     .and_then(|v| i32::try_from(v).ok()),
-                metadata,
+                metadata: if access.is_scoped() { None } else { metadata },
                 description,
                 genres,
                 poster_url: art("poster"),
                 banner_url: art("banner"),
                 backdrop_url: art("backdrop"),
                 progress,
+                can_play: access
+                    .is_scoped()
+                    .then(|| row.get::<i64, _>("can_play") != 0),
                 playback_state,
-                lifecycle: project_card_lifecycle(
-                    owners.get(id).cloned().unwrap_or_default(),
-                    managers.get(id),
-                ),
+                lifecycle: if access.is_scoped() {
+                    Default::default()
+                } else {
+                    project_card_lifecycle(
+                        owners.get(id).cloned().unwrap_or_default(),
+                        managers.get(id),
+                    )
+                },
             },
         });
     }

@@ -7,6 +7,8 @@ pub mod control;
 pub mod discovery;
 pub mod download_broker;
 pub mod extensions;
+pub mod family;
+pub mod family_annotations;
 pub mod health;
 pub mod library;
 pub mod library_catalog;

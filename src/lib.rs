@@ -9,6 +9,7 @@ pub mod debrid;
 pub mod download_broker;
 pub mod drivers;
 pub mod extensions;
+pub(crate) mod family;
 pub mod http;
 pub mod legacy_arr;
 pub mod library;

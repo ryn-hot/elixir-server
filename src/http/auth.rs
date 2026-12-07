@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::{
     auth::{
         home_profiles::{HomeRole, ProfileType},
-        sessions::AuthSessionError,
+        sessions::{AuthSessionError, SessionPrincipal, principal_for_session},
     },
     authz::{AuthorizationRepository, Capability, CapabilitySet},
     http::{error::ApiError, open_routes},
@@ -41,10 +41,12 @@ pub struct CurrentPrincipal {
     pub remember_device: bool,
     pub csrf_revision: i32,
     pub capability_revision: i64,
+    pub profile_selection_revision: i64,
     pub session_expires_at: DateTime<Utc>,
     pub access_expires_at: DateTime<Utc>,
     pub transport: AccountAuthTransport,
     capabilities: CapabilitySet,
+    family_limited: bool,
 }
 
 impl CurrentPrincipal {
@@ -64,6 +66,7 @@ impl CurrentPrincipal {
             profile_id,
             account_session_id,
             capability_revision,
+            profile_selection_revision: 1,
             csrf_revision: 1,
             role: HomeRole::Owner,
             profile_type: ProfileType::Account,
@@ -73,11 +76,16 @@ impl CurrentPrincipal {
             access_expires_at: expires,
             transport: AccountAuthTransport::Bearer,
             capabilities,
+            family_limited: false,
         }
     }
 
     pub fn has_capability(&self, capability: Capability) -> bool {
         self.capabilities.contains(capability)
+    }
+
+    pub(crate) fn family_limited(&self) -> bool {
+        self.family_limited
     }
 
     pub fn require(&self, capability: Capability) -> Result<(), ApiError> {
@@ -152,8 +160,7 @@ impl CurrentPrincipal {
                 }
             }
         }
-        Err(first_refusal
-            .unwrap_or_else(|| ApiError::unauthorized("missing authorization token")))
+        Err(first_refusal.unwrap_or_else(|| ApiError::unauthorized("missing authorization token")))
     }
 
     async fn load_strict_token(
@@ -165,44 +172,96 @@ impl CurrentPrincipal {
             .auth_service
             .verify_access_claims(token)
             .map_err(|_| ApiError::unauthorized("invalid or expired token"))?;
-        let authorization = AuthorizationRepository::new(&state.db_pool);
         for _ in 0..3 {
             let principal = state
                 .auth_service
                 .load_principal(&state.db_pool, &claims)
                 .await
                 .map_err(map_principal_error)?;
-            let effective = authorization
-                .load_effective(principal.profile_id, principal.role, principal.profile_type)
-                .await
-                .map_err(|error| {
-                    tracing::error!(error = %error, "failed to load principal capabilities");
-                    ApiError::internal("authorization service unavailable")
-                })?;
-            if effective.revision != principal.capability_revision {
-                continue;
+            if let Some(principal) =
+                Self::with_capabilities(state, principal, transport, claims.expires_at).await?
+            {
+                return Ok(principal);
             }
-            return Ok(Self {
-                user_id: principal.user_id,
-                account_session_id: principal.account_session_id,
-                home_id: principal.home_id,
-                profile_id: principal.profile_id,
-                role: principal.role,
-                profile_type: principal.profile_type,
-                profile_display_name: principal.profile_display_name,
-                remember_device: principal.remember_device,
-                csrf_revision: principal.csrf_revision,
-                capability_revision: principal.capability_revision,
-                session_expires_at: principal.session_expires_at,
-                access_expires_at: claims.expires_at,
-                transport,
-                capabilities: effective.capabilities,
-            });
         }
         Err(ApiError::internal(
             "authorization changed while loading the account principal",
         ))
     }
+
+    pub(crate) async fn with_capabilities(
+        state: &AppState,
+        principal: SessionPrincipal,
+        transport: AccountAuthTransport,
+        access_expires_at: DateTime<Utc>,
+    ) -> Result<Option<Self>, ApiError> {
+        let effective = AuthorizationRepository::new(&state.db_pool)
+            .load_effective(principal.profile_id, principal.role, principal.profile_type)
+            .await
+            .map_err(|error| {
+                tracing::error!(error = %error, "failed to load principal capabilities");
+                ApiError::internal("authorization service unavailable")
+            })?;
+        if effective.revision != principal.capability_revision {
+            return Ok(None);
+        }
+        let mut principal = Self {
+            user_id: principal.user_id,
+            account_session_id: principal.account_session_id,
+            home_id: principal.home_id,
+            profile_id: principal.profile_id,
+            role: principal.role,
+            profile_type: principal.profile_type,
+            profile_display_name: principal.profile_display_name,
+            remember_device: principal.remember_device,
+            csrf_revision: principal.csrf_revision,
+            capability_revision: principal.capability_revision,
+            profile_selection_revision: principal.profile_selection_revision,
+            session_expires_at: principal.session_expires_at,
+            access_expires_at,
+            transport,
+            capabilities: effective.capabilities,
+            family_limited: false,
+        };
+        if crate::family::limited_principal(state, &principal).await? {
+            principal.family_limited = true;
+            for capability in Capability::ALL {
+                if !matches!(
+                    capability,
+                    Capability::DevicesManageOwn | Capability::LibraryRead | Capability::MediaPlay
+                ) {
+                    principal.capabilities.remove(capability);
+                }
+            }
+        }
+        Ok(Some(principal))
+    }
+}
+
+/// Recheck the session used to open an authenticated playback
+/// connection. This path never issues a token or replaces request authentication.
+pub(crate) async fn load_principal_for_session(
+    state: &AppState,
+    user_id: Uuid,
+    session_id: Uuid,
+) -> Result<CurrentPrincipal, ApiError> {
+    for _ in 0..3 {
+        let principal = principal_for_session(&state.db_pool, user_id, session_id)
+            .await
+            .map_err(map_principal_error)?;
+        let expires = principal.session_expires_at;
+        if let Some(principal) = CurrentPrincipal::with_capabilities(
+            state,
+            principal,
+            AccountAuthTransport::Bearer,
+            expires,
+        )
+        .await?
+        {
+            return Ok(principal);
+        }
+    }
+    Err(ApiError::forbidden("account session changed"))
 }
 
 const fn home_role_rank(role: HomeRole) -> u8 {
@@ -314,7 +373,10 @@ mod tests {
     #[test]
     fn takes_a_token_from_the_add_on_page_cookie() {
         let request = Request::builder()
-            .header("cookie", "foo=bar; elixir_ui_token=cookie-token; theme=dark")
+            .header(
+                "cookie",
+                "foo=bar; elixir_ui_token=cookie-token; theme=dark",
+            )
             .body(())
             .unwrap();
         let (parts, _) = request.into_parts();

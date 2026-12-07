@@ -1,21 +1,23 @@
 use axum::{
     Json,
     extract::{Query, State},
+    http::HeaderMap,
 };
 use serde::Serialize;
 
 use crate::{
+    family::Access,
     http::{
-        auth::CurrentUser,
+        auth::{CurrentPrincipal, CurrentUser},
         error::{ApiError, ApiResult},
         handlers::playback::{
-            effective_playback_policy_from_config, merge_client_profile_with_server_profile,
-            profile_for_network,
+            effective_playback_policy_from_config, family_mutation_transport,
+            merge_client_profile_with_server_profile, profile_for_network,
         },
     },
     media_interactions::{
         PlaybackInteractionPreferences, PlaybackInteractionPreferencesPatch,
-        load_or_create_playback_preferences, update_playback_preferences,
+        load_or_create_scoped_playback_preferences, update_scoped_playback_preferences,
     },
     playback::{
         hardware::HardwareCapabilities,
@@ -119,22 +121,40 @@ pub async fn profile(
 
 pub async fn playback_interactions(
     State(state): State<AppState>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
 ) -> ApiResult<Json<PlaybackInteractionPreferencesResponse>> {
-    let preferences = load_or_create_playback_preferences(&state.db_pool, user.user_id)
-        .await
-        .map_err(map_preferences_error)?;
+    let access = Access::load(&state, &user).await?;
+    let preferences = load_or_create_scoped_playback_preferences(
+        &state.db_pool,
+        user.user_id,
+        access.managed_profile_id(),
+    )
+    .await
+    .map_err(map_preferences_error)?;
     Ok(Json(PlaybackInteractionPreferencesResponse { preferences }))
 }
 
 pub async fn update_playback_interactions(
     State(state): State<AppState>,
-    user: CurrentUser,
+    user: CurrentPrincipal,
+    headers: HeaderMap,
     Json(body): Json<PlaybackInteractionPreferencesPatch>,
 ) -> ApiResult<Json<PlaybackInteractionPreferencesResponse>> {
-    let preferences = update_playback_preferences(&state.db_pool, user.user_id, body)
-        .await
-        .map_err(map_preferences_error)?;
+    let access = Access::load(&state, &user).await?;
+    family_mutation_transport(&state, &user, &headers, access.enforces_family())?;
+    if access.is_scoped() && body.segment_provider_settings.is_some() {
+        return Err(ApiError::forbidden(
+            "playback provider configuration requires server management",
+        ));
+    }
+    let preferences = update_scoped_playback_preferences(
+        &state.db_pool,
+        user.user_id,
+        access.managed_profile_id(),
+        body,
+    )
+    .await
+    .map_err(map_preferences_error)?;
     Ok(Json(PlaybackInteractionPreferencesResponse { preferences }))
 }
 

@@ -1,4 +1,4 @@
-use std::path::Path as FsPath;
+use std::{collections::HashMap, path::Path as FsPath};
 
 use axum::{
     Json,
@@ -7,10 +7,13 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 use uuid::Uuid;
 
+use super::library::LibraryQuery;
 use crate::{
     authz::Capability,
+    family::Access,
     http::{
         auth::{AccountAuthTransport, CurrentPrincipal},
         error::{ApiError, ApiResult},
@@ -92,11 +95,12 @@ pub async fn libraries(
     principal: CurrentPrincipal,
 ) -> ApiResult<Json<Vec<LibraryDefinition>>> {
     principal.require(Capability::LibraryRead)?;
-    Ok(Json(
-        catalog::list_libraries(&state.db_pool)
-            .await
-            .map_err(catalog_error)?,
-    ))
+    let access = Access::load(&state, &principal).await?;
+    let mut libraries = catalog::list_libraries(&state.db_pool)
+        .await
+        .map_err(catalog_error)?;
+    libraries.retain(|library| access.allows_library(&library.id));
+    Ok(Json(libraries))
 }
 
 #[derive(Deserialize)]
@@ -183,27 +187,91 @@ pub async fn folder_roots(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<BrowseRoot>>> {
     principal.require(Capability::LibraryRead)?;
+    let access = Access::load(&state, &principal).await?;
+    if !access.allows_library(&id) {
+        return Err(ApiError::not_found("library does not exist"));
+    }
+    if !access.folders_allowed() {
+        return Err(ApiError::forbidden(
+            "folder navigation is unavailable for this profile",
+        ));
+    }
     require_library(&state, &id).await?;
     let roots = catalog::roots_for_library(&state.db_pool, &id)
         .await
         .map_err(catalog_error)?;
+    let counts = if access.is_scoped() {
+        Some(visible_root_counts(&state.db_pool, &access, &id).await?)
+    } else {
+        None
+    };
     Ok(Json(
         roots
             .into_iter()
+            .filter(|root| counts.as_ref().is_none_or(|counts| {
+                counts.get(&root.id).is_some_and(|count| *count > 0)
+            }))
             .map(|root| {
                 let name = FsPath::new(&root.path)
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("Library folder")
                     .to_owned();
+                let file_count = counts.as_ref().map_or(root.file_count, |counts| {
+                    counts.get(&root.id).copied().unwrap_or(0)
+                });
                 BrowseRoot {
                     id: root.id,
                     name,
-                    file_count: root.file_count,
+                    file_count,
                 }
             })
             .collect(),
     ))
+}
+
+async fn visible_root_counts(
+    pool: &sqlx::AnyPool,
+    access: &Access,
+    library_id: &str,
+) -> ApiResult<HashMap<String, i64>> {
+    let mut query = LibraryQuery::default();
+    let library = query.bind(library_id);
+    let movies = access.movie_sql(
+        "m.movie_id",
+        Some("f.media_file_id"),
+        Some(library_id),
+        None,
+        |v| query.bind(v),
+    );
+    let episodes = access.episode_sql(
+        "e.id",
+        Some("f.media_file_id"),
+        Some(library_id),
+        None,
+        |v| query.bind(v),
+    );
+    query.sql = format!(
+        "SELECT r.id, COUNT(DISTINCT f.media_file_id) AS file_count
+         FROM library_root_files f JOIN library_roots r ON r.id=f.root_id
+         JOIN library_catalog c ON c.id=r.library_id
+         WHERE r.library_id={library} AND (
+             (c.media_type='movie' AND EXISTS (
+                 SELECT 1 FROM movie_files m WHERE m.media_file_id=f.media_file_id AND {movies}
+             )) OR EXISTS (
+                 SELECT 1 FROM episode_files ef JOIN episodes e ON e.id=ef.episode_id
+                 JOIN series s ON s.id=e.series_id
+                 WHERE ef.media_file_id=f.media_file_id AND s.library_type=c.media_type AND {episodes}
+             )
+         )
+         GROUP BY r.id"
+    );
+    Ok(query
+        .fetch(pool)
+        .await?
+        .into_iter()
+        .map(|row| (row.get("id"), row.get("file_count")))
+        .collect())
 }
 
 #[derive(Deserialize)]

@@ -1,4 +1,5 @@
 use axum::{
+    Extension,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -16,7 +17,12 @@ use uuid::Uuid;
 
 use crate::{
     artwork::ArtworkKind,
-    http::error::{ApiError, ApiResult},
+    authz::Capability,
+    family::{self, Access},
+    http::{
+        auth::{CurrentPrincipal, load_principal_for_session},
+        error::{ApiError, ApiResult},
+    },
     state::AppState,
 };
 
@@ -31,9 +37,22 @@ pub async fn get_artwork(
     Path(id): Path<String>,
     Query(query): Query<ArtworkQuery>,
     headers: HeaderMap,
+    principal: Option<Extension<CurrentPrincipal>>,
 ) -> ApiResult<Response> {
+    let protected = family::enforcement_active(&state).await?;
+    let principal = if protected {
+        let principal = principal
+            .ok_or_else(|| ApiError::unauthorized("library artwork requires sign-in"))?
+            .0;
+        principal.require(Capability::LibraryRead)?;
+        Some(principal)
+    } else {
+        None
+    };
     let row = sqlx::query(
-        "SELECT ar.url, ar.kind, ac.local_path FROM artwork_refs ar LEFT JOIN artwork_cache ac ON ac.artwork_id = ar.id WHERE ar.id = $1 LIMIT 1",
+        "SELECT ar.url, ar.kind, ar.owner_type, ar.owner_id, ac.local_path
+         FROM artwork_refs ar LEFT JOIN artwork_cache ac ON ac.artwork_id = ar.id
+         WHERE ar.id = $1 LIMIT 1",
     )
     .bind(&id)
     .fetch_optional(&state.db_pool)
@@ -44,6 +63,11 @@ pub async fn get_artwork(
         return Err(ApiError::not_found("artwork not found"));
     };
 
+    let owner_type: String = row.try_get("owner_type").map_err(family::internal)?;
+    let owner_id: String = row.try_get("owner_id").map_err(family::internal)?;
+    if let Some(principal) = &principal {
+        check_access(&state, principal, &owner_type, &owner_id).await?;
+    }
     let url: Option<String> = row.try_get("url").ok();
     let kind: Option<String> = row.try_get("kind").ok();
     let mut local_path: Option<String> = row.try_get("local_path").ok();
@@ -71,15 +95,61 @@ pub async fn get_artwork(
 
     if let Some(path) = local_path {
         let resolved = resolve_variant_path(&state, &id, &path, &query).await?;
+        if let Some(principal) = &principal {
+            // Fetching or resizing artwork can span a guardian's change or switch.
+            let current =
+                load_principal_for_session(&state, principal.user_id, principal.account_session_id)
+                    .await?;
+            if current.profile_selection_revision != principal.profile_selection_revision {
+                return Err(ApiError::not_found("artwork not found"));
+            }
+            current.require(Capability::LibraryRead)?;
+            check_access(&state, &current, &owner_type, &owner_id).await?;
+            let mut response = serve_file(&resolved, &headers).await?;
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("private, no-store"),
+            );
+            return Ok(response);
+        }
         return serve_file(&resolved, &headers).await;
     }
 
-    if let Some(url) = url {
+    if !protected && let Some(url) = url {
         let response = axum::response::Redirect::temporary(&url).into_response();
         return Ok(response);
     }
 
     Ok(StatusCode::NOT_FOUND.into_response())
+}
+
+async fn check_access(
+    state: &AppState,
+    principal: &CurrentPrincipal,
+    kind: &str,
+    id: &str,
+) -> ApiResult<()> {
+    let access = Access::load(state, principal).await?;
+    if !access.is_scoped() {
+        return Ok(());
+    }
+    match kind {
+        "movie" => access.require_title(&state.db_pool, kind, id).await,
+        "series" | "anime" => {
+            let actual_kind: Option<String> =
+                sqlx::query_scalar("SELECT library_type FROM series WHERE id=$1")
+                    .bind(id)
+                    .fetch_optional(&state.db_pool)
+                    .await
+                    .map_err(family::internal)?;
+            let actual_kind =
+                actual_kind.ok_or_else(|| ApiError::not_found("artwork not found"))?;
+            access.require_title(&state.db_pool, &actual_kind, id).await
+        }
+        "episode" => access.require_episode(&state.db_pool, id).await,
+        "season" => access.require_season(&state.db_pool, id).await,
+        _ => Err(ApiError::not_found("artwork not found")),
+    }
 }
 
 async fn resolve_variant_path(

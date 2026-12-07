@@ -37,18 +37,14 @@ fn owner_only() -> ApiError {
 }
 
 /// The line the server writes at its start where it applies. It holds no secret.
-pub const OWNER_SETUP_WARNING: &str = "This server has more than one account and the add-on shop does not know the owner's home yet, so add-ons, the downloads' network protection and removals from the library are refused for everyone. Name the owner's home once with the marketplace-owner-setup command on this computer.";
+pub const OWNER_SETUP_WARNING: &str = "This server has more than one home and the add-on shop does not know the owner's home yet, so add-ons, the downloads' network protection and removals from the library are refused for everyone. Name the owner's home once with the marketplace-owner-setup command on this computer.";
 
-/// Whether the start's warning applies: more than one account, and no home stored for the
-/// add-on shop. Every account owns a home (made with the account, or by the migration that
-/// brought homes in), so more than one account means more than one home, and every owner-only
-/// route then answers the shop's 409 to everyone, the owner too. Gives the line to write, or
-/// `None`.
+/// Warn only when several homes make local owner setup necessary.
 pub async fn owner_setup_warning(pool: &sqlx::AnyPool) -> anyhow::Result<Option<&'static str>> {
-    let accounts: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS BIGINT) FROM users")
+    let homes: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS BIGINT) FROM homes")
         .fetch_one(pool)
         .await?;
-    if accounts <= 1 {
+    if homes <= 1 {
         return Ok(None);
     }
     let stored: Option<Option<String>> =
@@ -61,6 +57,28 @@ pub async fn owner_setup_warning(pool: &sqlx::AnyPool) -> anyhow::Result<Option<
     })
 }
 
+pub(crate) async fn server_home_id(pool: &sqlx::AnyPool) -> anyhow::Result<Option<Uuid>> {
+    resolve_server_home(pool).await.map(|(home, _)| home)
+}
+
+async fn resolve_server_home(pool: &sqlx::AnyPool) -> anyhow::Result<(Option<Uuid>, bool)> {
+    let stored: Option<Option<String>> =
+        sqlx::query_scalar("SELECT home_id FROM marketplace_preferences WHERE singleton=1")
+            .fetch_optional(pool)
+            .await?;
+    let stored = stored.ok_or_else(|| anyhow::anyhow!("marketplace preferences are missing"))?;
+    if let Some(home) = stored {
+        return Ok((Some(Uuid::parse_str(&home)?), true));
+    }
+    let homes: Vec<String> = sqlx::query_scalar("SELECT id FROM homes ORDER BY id LIMIT 2")
+        .fetch_all(pool)
+        .await?;
+    match homes.as_slice() {
+        [home] => Ok((Some(Uuid::parse_str(home)?), false)),
+        _ => Ok((None, false)),
+    }
+}
+
 /// Refuses with 403 `owner_only`, or with the shop's 409 where the server's owner cannot be told
 /// yet. Never 401: the caller is signed in.
 pub(crate) async fn require_server_owner(
@@ -70,30 +88,14 @@ pub(crate) async fn require_server_owner(
     if principal.role != HomeRole::Owner || principal.profile_type != ProfileType::Account {
         return Err(owner_only());
     }
-    let stored: Option<Option<String>> =
-        sqlx::query_scalar("SELECT home_id FROM marketplace_preferences WHERE singleton=1")
-            .fetch_optional(&state.db_pool)
-            .await
-            .map_err(|error| map_error(error.into()))?;
-    let Some(stored) = stored else {
-        // The shop refuses the same way when its row is missing.
-        return Err(map_error(anyhow::anyhow!(
-            "marketplace preferences are missing"
-        )));
-    };
-    if let Some(home) = stored {
-        let home = Uuid::parse_str(&home).map_err(|error| map_error(error.into()))?;
-        if home != principal.home_id {
-            return Err(owner_only());
-        }
-        return Ok(());
-    }
-    let homes: Vec<String> = sqlx::query_scalar("SELECT id FROM homes ORDER BY id LIMIT 2")
-        .fetch_all(&state.db_pool)
+    let (home, explicitly_bound) = resolve_server_home(&state.db_pool)
         .await
-        .map_err(|error| map_error(error.into()))?;
-    if homes.len() != 1 || homes[0] != principal.home_id.to_string() {
-        return Err(map_error(ChangeError::OwnerSetupRequired.into()));
+        .map_err(map_error)?;
+    if home == Some(principal.home_id) {
+        Ok(())
+    } else if explicitly_bound {
+        Err(owner_only())
+    } else {
+        Err(map_error(ChangeError::OwnerSetupRequired.into()))
     }
-    Ok(())
 }

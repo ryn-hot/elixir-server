@@ -15,7 +15,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::{http::auth::CurrentPrincipal, state::AppState};
+use crate::{
+    auth::home_profiles::{HomeRole, ProfileType},
+    http::{auth::CurrentPrincipal, error::ApiError},
+    state::AppState,
+};
 
 /// A route that answers without a sign-in, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,15 +207,64 @@ pub(crate) async fn require_sign_in(
         .extensions()
         .get::<MatchedPath>()
         .map(|matched| matched.as_str().to_owned());
+    let mut signed_in_artwork = false;
     if pattern
         .as_deref()
         .is_some_and(|pattern| is_open(request.method(), pattern))
     {
-        return next.run(request).await;
+        if pattern.as_deref() == Some("/api/v1/artwork/:id") {
+            match crate::family::enforcement_active(&state).await {
+                Ok(false) => return next.run(request).await,
+                Ok(true) => signed_in_artwork = true,
+                Err(error) => return not_kept(error.into_response()),
+            }
+        } else {
+            return next.run(request).await;
+        }
     }
     let (mut parts, body) = request.into_parts();
     match CurrentPrincipal::load_strict(&parts, &state).await {
         Ok(principal) => {
+            let playback_only = principal.family_limited();
+            let household_viewer = !playback_only
+                && (principal.role == HomeRole::Viewer
+                    || principal.profile_type == ProfileType::Managed);
+            let scoped_viewer = if household_viewer {
+                match crate::family::enforcement_active(&state).await {
+                    Ok(active) => active,
+                    Err(error) => return not_kept(error.into_response()),
+                }
+            } else {
+                false
+            };
+            // A pre-existing viewer can retain an independent Live grant. Its
+            // Live endpoints still apply the existing provider authorization.
+            let legacy_live = scoped_viewer
+                && pattern
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with("/api/v1/live/"));
+            if playback_only || (scoped_viewer && !legacy_live) {
+                if !pattern
+                    .as_deref()
+                    .is_some_and(|pattern| family_route(&parts.method, pattern))
+                {
+                    return not_kept(
+                        ApiError::forbidden("this profile has access to shared video only")
+                            .into_response(),
+                    );
+                }
+                if !matches!(parts.method, Method::GET | Method::HEAD)
+                    && let Err(error) = super::handlers::marketplace::validate_mutation_transport(
+                        &state.auth_service,
+                        principal.transport,
+                        principal.account_session_id,
+                        principal.csrf_revision,
+                        &parts.headers,
+                    )
+                {
+                    return not_kept(error.into_response());
+                }
+            }
             // After the sign-in: a route that changes the server itself is for its owner alone.
             if pattern
                 .as_deref()
@@ -224,7 +277,12 @@ pub(crate) async fn require_sign_in(
                 }
             }
             parts.extensions.insert(principal);
-            next.run(Request::from_parts(parts, body)).await
+            let response = next.run(Request::from_parts(parts, body)).await;
+            if signed_in_artwork {
+                not_kept(response)
+            } else {
+                response
+            }
         }
         Err(error) => {
             let response = if pattern
@@ -239,6 +297,57 @@ pub(crate) async fn require_sign_in(
             };
             not_kept(response)
         }
+    }
+}
+
+// Family and invite-only accounts share local video. An existing management
+// handler using CurrentUser alone must still be inaccessible to this principal.
+// Each listed catalog and playback read also applies resource-level authorization.
+fn family_route(method: &Method, pattern: &str) -> bool {
+    match *method {
+        Method::GET | Method::HEAD => matches!(
+            pattern,
+            "/api/v1/auth/session"
+                | "/api/v1/profiles"
+                | "/api/v1/libraries"
+                | "/api/v1/libraries/:id/folder-roots"
+                | "/api/v1/library/items"
+                | "/api/v1/library/browse"
+                | "/api/v1/library/folders"
+                | "/api/v1/library/items/:id"
+                | "/api/v1/library/series/:id/seasons"
+                | "/api/v1/library/seasons/:id"
+                | "/api/v1/library/seasons/:id/episodes"
+                | "/api/v1/library/episodes/:id"
+                | "/api/v1/artwork/:id"
+                | "/api/v1/items/:item_type/:item_id/segments"
+                | "/api/v1/items/:item_type/:item_id/watch-state"
+                | "/api/v1/profile/playback"
+                | "/api/v1/profile/playback-interactions"
+                | "/api/v1/sessions/:id"
+                | "/api/v1/sessions/:id/resume"
+                | "/api/v1/sessions/:id/poll"
+                | "/stream/direct/:id"
+                | "/stream/subtitle/:id/:subtitle_id"
+                | "/sessions/:id/master.m3u8"
+                | "/sessions/:id/:segment"
+        ),
+        Method::POST => matches!(
+            pattern,
+            "/api/v1/auth/logout"
+                | "/api/v1/profiles/:id/select"
+                | "/api/v1/sharing/invites/accept"
+                | "/api/v1/items/:item_type/:item_id/watch-state/watched"
+                | "/api/v1/items/:item_type/:item_id/watch-state/unwatched"
+                | "/api/v1/items/:item_type/:item_id/watch-state/reset"
+                | "/api/v1/play"
+                | "/api/v1/sessions/:id/seek"
+                | "/api/v1/sessions/:id/heartbeat"
+                | "/api/v1/sessions/:id/progress"
+                | "/api/v1/sessions/:id/end"
+        ),
+        Method::PUT => pattern == "/api/v1/profile/playback-interactions",
+        _ => false,
     }
 }
 

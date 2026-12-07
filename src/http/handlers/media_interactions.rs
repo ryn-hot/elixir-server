@@ -5,8 +5,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    family::Access,
     http::{
-        auth::CurrentUser,
+        auth::{CurrentPrincipal, CurrentUser},
         error::{ApiError, ApiResult},
     },
     media_interactions::{
@@ -138,17 +139,52 @@ pub async fn list_file_segments(
 
 pub async fn list_item_segments(
     State(state): State<AppState>,
-    _user: CurrentUser,
+    principal: CurrentPrincipal,
     AxumPath((item_type, item_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Json<ItemMediaSegmentsResponse>> {
     require_media_interaction_support_api(&state)?;
-    let active = list_active_segments_for_item(&state.db_pool, &item_type, &item_id)
-        .await
-        .map_err(map_media_interaction_error)?;
-    let candidates = list_segment_candidates_for_item(&state.db_pool, &item_type, &item_id)
-        .await
-        .map_err(map_media_interaction_error)?;
     let normalized_item_type = item_type.trim().to_ascii_lowercase().replace('-', "_");
+    let access = Access::load(&state, &principal).await?;
+    if access.is_scoped() {
+        match normalized_item_type.as_str() {
+            "movie" => access.require_title(&state.db_pool, "movie", &item_id).await?,
+            "episode" => access.require_episode(&state.db_pool, &item_id).await?,
+            _ => return Err(ApiError::not_found("media not found")),
+        }
+    }
+    let mut active = list_active_segments_for_item(&state.db_pool, &item_type, &item_id)
+        .await
+        .map_err(map_media_interaction_error)?;
+    let candidates = if access.is_scoped() {
+        let mut allowed_files = std::collections::HashMap::new();
+        let mut visible = Vec::with_capacity(active.len());
+        for mut segment in active {
+            let allowed = if let Some(allowed) = allowed_files.get(&segment.media_file_id) {
+                *allowed
+            } else {
+                let allowed = match access.require_play(
+                    &state.db_pool, &normalized_item_type, &item_id, &segment.media_file_id
+                ).await {
+                    Ok(()) => true,
+                    Err(ApiError::NotFound(_) | ApiError::Forbidden(_)) => false,
+                    Err(error) => return Err(error),
+                };
+                allowed_files.insert(segment.media_file_id.clone(), allowed);
+                allowed
+            };
+            if allowed {
+                segment.metadata = None;
+                segment.canonical_candidate_id = None;
+                visible.push(segment);
+            }
+        }
+        active = visible;
+        Vec::new()
+    } else {
+        list_segment_candidates_for_item(&state.db_pool, &item_type, &item_id)
+            .await
+            .map_err(map_media_interaction_error)?
+    };
 
     Ok(Json(ItemMediaSegmentsResponse {
         item_type: normalized_item_type,

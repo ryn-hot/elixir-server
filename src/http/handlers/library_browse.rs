@@ -1,8 +1,9 @@
 //! Full, read-only local catalog. The deployed array endpoint remains in the parent module.
-use super::{LibraryItemResponse, parse_language_header};
+use super::{LibraryItemResponse, WatchScope, parse_language_header};
 use crate::{
     authz::Capability,
     db::DatabaseDriver,
+    family::Access,
     http::{
         auth::CurrentPrincipal,
         error::{ApiError, ApiResult},
@@ -188,13 +189,29 @@ fn validate_folder(path: &str) -> ApiResult<()> {
 }
 
 impl Scope {
-    async fn resolve(pool: &AnyPool, params: &BrowseQuery, folders: bool) -> ApiResult<Self> {
+    async fn resolve(
+        pool: &AnyPool,
+        params: &BrowseQuery,
+        folders: bool,
+        access: &Access,
+    ) -> ApiResult<Self> {
         let mut library_id = bounded_text(params.library_id.as_deref(), 160)?;
         let root_id = bounded_text(params.root_id.as_deref(), 160)?;
         let path = params.path.clone().unwrap_or_default();
         validate_folder(&path)?;
         if (folders || !path.is_empty()) && root_id.is_none() {
             return Err(ApiError::bad_request("folder navigation requires root_id"));
+        }
+        if (folders || root_id.is_some()) && !access.folders_allowed() {
+            return Err(ApiError::forbidden(
+                "folder navigation is unavailable for this profile",
+            ));
+        }
+        if library_id
+            .as_deref()
+            .is_some_and(|id| !access.allows_library(id))
+        {
+            return Err(ApiError::not_found("library does not exist"));
         }
         let kind = bounded_text(params.kind.as_deref(), 20)?;
         if kind
@@ -215,6 +232,9 @@ impl Scope {
                     .await
                     .map_err(internal)?
                     .ok_or_else(|| ApiError::not_found("library root does not exist"))?;
+            if !access.allows_library(&linked) {
+                return Err(ApiError::not_found("library root does not exist"));
+            }
             if library_id.as_ref().is_some_and(|id| id != &linked) {
                 return Err(ApiError::not_found(
                     "library root does not belong to this library",
@@ -276,6 +296,7 @@ async fn keys(
     driver: DatabaseDriver,
     account: &str,
     profile: &str,
+    access: &Access,
     params: &BrowseQuery,
     scope: &Scope,
 ) -> ApiResult<KeyPage> {
@@ -283,9 +304,13 @@ async fn keys(
     if !(1..=100).contains(&limit) {
         return Err(ApiError::bad_request("limit must be between 1 and 100"));
     }
-    let fingerprint = URL_SAFE_NO_PAD.encode(Sha256::digest(
-        serde_json::to_vec(&(account, profile, scope)).map_err(internal)?,
-    ));
+    let fingerprint_input = if access.enforces_family() {
+        serde_json::to_vec(&(account, profile, access.revision(), scope))
+    } else {
+        serde_json::to_vec(&(account, profile, scope))
+    }
+    .map_err(internal)?;
+    let fingerprint = URL_SAFE_NO_PAD.encode(Sha256::digest(fingerprint_input));
     let position = params
         .cursor
         .as_deref()
@@ -294,7 +319,8 @@ async fn keys(
     let statement = query::build(
         driver,
         scope,
-        account,
+        &WatchScope::new(account, access),
+        access,
         position.as_ref(),
         limit,
         params.include_total,
@@ -346,20 +372,25 @@ pub async fn items(
     Query(params): Query<BrowseQuery>,
 ) -> ApiResult<Json<Page<BrowseCard>>> {
     principal.require(Capability::LibraryRead)?;
+    let access = Access::load(&state, &principal).await?;
     let account = principal.user_id.to_string();
-    let scope = Scope::resolve(&state.db_pool, &params, false).await?;
+    let watch = WatchScope::new(&account, &access);
+    let scope = Scope::resolve(&state.db_pool, &params, false, &access).await?;
     let page = keys(
         &state.db_pool,
         state.db_driver,
         &account,
         &principal.profile_id.to_string(),
+        &access,
         &params,
         &scope,
     )
     .await?;
     let items = cards::hydrate(
         &state.db_pool,
-        &account,
+        &watch,
+        &access,
+        &scope,
         &page.items,
         &parse_language_header(&headers),
     )
@@ -377,12 +408,14 @@ pub async fn folders(
     Query(params): Query<BrowseQuery>,
 ) -> ApiResult<Json<Page<Folder>>> {
     principal.require(Capability::LibraryRead)?;
-    let scope = Scope::resolve(&state.db_pool, &params, true).await?;
+    let access = Access::load(&state, &principal).await?;
+    let scope = Scope::resolve(&state.db_pool, &params, true, &access).await?;
     let page = keys(
         &state.db_pool,
         state.db_driver,
         &principal.user_id.to_string(),
         &principal.profile_id.to_string(),
+        &access,
         &params,
         &scope,
     )

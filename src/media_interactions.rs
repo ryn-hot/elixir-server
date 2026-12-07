@@ -8824,39 +8824,55 @@ pub async fn load_or_create_playback_preferences(
     pool: &AnyPool,
     user_id: Uuid,
 ) -> Result<PlaybackInteractionPreferences> {
-    if let Some(preferences) = load_playback_preferences(pool, user_id).await? {
+    load_or_create_scoped_playback_preferences(pool, user_id, None).await
+}
+
+pub(crate) async fn load_or_create_scoped_playback_preferences(
+    pool: &AnyPool,
+    user_id: Uuid,
+    profile_id: Option<Uuid>,
+) -> Result<PlaybackInteractionPreferences> {
+    let (table, key, id) = playback_preference_scope(user_id, profile_id);
+    if let Some(preferences) = load_playback_preferences(pool, table, key, id).await? {
         return Ok(preferences);
     }
 
     let defaults = default_playback_preferences();
-    sqlx::query::<sqlx::Any>(
-        "INSERT INTO user_playback_preferences
-            (user_id, skip_intro_behavior, skip_recap_behavior, skip_preview_behavior,
+    let sql = format!(
+        "INSERT INTO {table}
+            ({key}, skip_intro_behavior, skip_recap_behavior, skip_preview_behavior,
              skip_credits_behavior, skip_outro_behavior, autoplay_enabled,
              autoplay_countdown_seconds, autoplay_max_consecutive,
              autoplay_max_elapsed_minutes, segment_provider_settings_json,
              created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7 != 0, $8, $9, $10, $11, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-    )
-    .bind(user_id.to_string())
-    .bind(&defaults.skip_intro_behavior)
-    .bind(&defaults.skip_recap_behavior)
-    .bind(&defaults.skip_preview_behavior)
-    .bind(&defaults.skip_credits_behavior)
-    .bind(&defaults.skip_outro_behavior)
-    .bind(if defaults.autoplay_enabled {
-        1_i64
-    } else {
-        0_i64
-    })
-    .bind(defaults.autoplay_countdown_seconds)
-    .bind(defaults.autoplay_max_consecutive)
-    .bind(defaults.autoplay_max_elapsed_minutes)
-    .bind(defaults.segment_provider_settings.to_string())
-    .execute(pool)
-    .await
-    .context("creating default playback interaction preferences")?;
+         VALUES ($1, $2, $3, $4, $5, $6, $7 != 0, $8, $9, $10, $11, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         ON CONFLICT({key}) DO NOTHING"
+    );
+    let inserted = sqlx::query(&sql)
+        .bind(id.to_string())
+        .bind(&defaults.skip_intro_behavior)
+        .bind(&defaults.skip_recap_behavior)
+        .bind(&defaults.skip_preview_behavior)
+        .bind(&defaults.skip_credits_behavior)
+        .bind(&defaults.skip_outro_behavior)
+        .bind(if defaults.autoplay_enabled {
+            1_i64
+        } else {
+            0_i64
+        })
+        .bind(defaults.autoplay_countdown_seconds)
+        .bind(defaults.autoplay_max_consecutive)
+        .bind(defaults.autoplay_max_elapsed_minutes)
+        .bind(defaults.segment_provider_settings.to_string())
+        .execute(pool)
+        .await
+        .context("creating default playback interaction preferences")?;
 
+    if inserted.rows_affected() == 0 {
+        return load_playback_preferences(pool, table, key, id)
+            .await?
+            .context("playback interaction preferences unavailable");
+    }
     Ok(defaults)
 }
 
@@ -8865,7 +8881,18 @@ pub async fn update_playback_preferences(
     user_id: Uuid,
     patch: PlaybackInteractionPreferencesPatch,
 ) -> Result<PlaybackInteractionPreferences> {
-    let mut preferences = load_or_create_playback_preferences(pool, user_id).await?;
+    update_scoped_playback_preferences(pool, user_id, None, patch).await
+}
+
+pub(crate) async fn update_scoped_playback_preferences(
+    pool: &AnyPool,
+    user_id: Uuid,
+    profile_id: Option<Uuid>,
+    patch: PlaybackInteractionPreferencesPatch,
+) -> Result<PlaybackInteractionPreferences> {
+    let mut preferences =
+        load_or_create_scoped_playback_preferences(pool, user_id, profile_id).await?;
+    let (table, key, id) = playback_preference_scope(user_id, profile_id);
 
     if let Some(value) = patch.skip_intro_behavior {
         preferences.skip_intro_behavior = validate_skip_behavior(&value)?;
@@ -8899,8 +8926,8 @@ pub async fn update_playback_preferences(
             merge_segment_provider_settings(&preferences.segment_provider_settings, value)?;
     }
 
-    sqlx::query::<sqlx::Any>(
-        "UPDATE user_playback_preferences
+    let sql = format!(
+        "UPDATE {table}
          SET skip_intro_behavior = $1,
              skip_recap_behavior = $2,
              skip_preview_behavior = $3,
@@ -8912,26 +8939,27 @@ pub async fn update_playback_preferences(
              autoplay_max_elapsed_minutes = $9,
              segment_provider_settings_json = $10,
              updated_at = CURRENT_TIMESTAMP
-         WHERE user_id = $11",
-    )
-    .bind(&preferences.skip_intro_behavior)
-    .bind(&preferences.skip_recap_behavior)
-    .bind(&preferences.skip_preview_behavior)
-    .bind(&preferences.skip_credits_behavior)
-    .bind(&preferences.skip_outro_behavior)
-    .bind(if preferences.autoplay_enabled {
-        1_i64
-    } else {
-        0_i64
-    })
-    .bind(preferences.autoplay_countdown_seconds)
-    .bind(preferences.autoplay_max_consecutive)
-    .bind(preferences.autoplay_max_elapsed_minutes)
-    .bind(preferences.segment_provider_settings.to_string())
-    .bind(user_id.to_string())
-    .execute(pool)
-    .await
-    .context("updating playback interaction preferences")?;
+         WHERE {key} = $11"
+    );
+    sqlx::query(&sql)
+        .bind(&preferences.skip_intro_behavior)
+        .bind(&preferences.skip_recap_behavior)
+        .bind(&preferences.skip_preview_behavior)
+        .bind(&preferences.skip_credits_behavior)
+        .bind(&preferences.skip_outro_behavior)
+        .bind(if preferences.autoplay_enabled {
+            1_i64
+        } else {
+            0_i64
+        })
+        .bind(preferences.autoplay_countdown_seconds)
+        .bind(preferences.autoplay_max_consecutive)
+        .bind(preferences.autoplay_max_elapsed_minutes)
+        .bind(preferences.segment_provider_settings.to_string())
+        .bind(id.to_string())
+        .execute(pool)
+        .await
+        .context("updating playback interaction preferences")?;
 
     Ok(preferences)
 }
@@ -9833,25 +9861,38 @@ fn timestamp_after_seconds(seconds: i64) -> String {
         .to_string()
 }
 
+fn playback_preference_scope(
+    user_id: Uuid,
+    profile_id: Option<Uuid>,
+) -> (&'static str, &'static str, Uuid) {
+    match profile_id {
+        Some(id) => ("profile_playback_preferences", "profile_id", id),
+        None => ("user_playback_preferences", "user_id", user_id),
+    }
+}
+
 async fn load_playback_preferences(
     pool: &AnyPool,
-    user_id: Uuid,
+    table: &'static str,
+    key: &'static str,
+    id: Uuid,
 ) -> Result<Option<PlaybackInteractionPreferences>> {
-    let row = sqlx::query::<sqlx::Any>(
+    let sql = format!(
         "SELECT skip_intro_behavior, skip_recap_behavior, skip_preview_behavior,
                 skip_credits_behavior, skip_outro_behavior,
                 CASE WHEN autoplay_enabled THEN 1 ELSE 0 END AS autoplay_enabled,
                 autoplay_countdown_seconds, autoplay_max_consecutive,
                 autoplay_max_elapsed_minutes,
                 segment_provider_settings_json
-         FROM user_playback_preferences
-         WHERE user_id = $1
-         LIMIT 1",
-    )
-    .bind(user_id.to_string())
-    .fetch_optional(pool)
-    .await
-    .context("loading playback interaction preferences")?;
+         FROM {table}
+         WHERE {key} = $1
+         LIMIT 1"
+    );
+    let row = sqlx::query(&sql)
+        .bind(id.to_string())
+        .fetch_optional(pool)
+        .await
+        .context("loading playback interaction preferences")?;
 
     Ok(row.as_ref().map(playback_preferences_from_row))
 }

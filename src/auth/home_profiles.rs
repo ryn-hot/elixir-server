@@ -318,7 +318,7 @@ impl<'a> HomeProfileRepository<'a> {
                     CAST(created_at AS TEXT) AS created_at,
                     CAST(updated_at AS TEXT) AS updated_at
              FROM profiles
-             WHERE id = $1",
+             WHERE id = $1 AND archived_at IS NULL",
         )
         .bind(profile_id.to_string())
         .fetch_optional(self.pool)
@@ -340,7 +340,7 @@ impl<'a> HomeProfileRepository<'a> {
                     CAST(created_at AS TEXT) AS created_at,
                     CAST(updated_at AS TEXT) AS updated_at
              FROM profiles
-             WHERE home_id = $1
+             WHERE home_id = $1 AND archived_at IS NULL
              ORDER BY CASE WHEN is_default THEN 0 ELSE 1 END,
                       LOWER(display_name),
                       id",

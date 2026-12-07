@@ -22,6 +22,7 @@ use crate::{
         list_library_episode_acquisition_projections,
         rebuild_library_episode_acquisition_states_for_subscription,
     },
+    authz::Capability,
     db::models::MediaType,
     extensions::{
         ExternalIds, MediaIdentity,
@@ -32,7 +33,11 @@ use crate::{
             NewMediaOwnerReleaseEvent,
         },
     },
-    http::error::{ApiError, ApiResult},
+    family::Access,
+    http::{
+        auth::CurrentPrincipal,
+        error::{ApiError, ApiResult},
+    },
     library::{
         ensure_series_episode_catalog_from_local_metadata,
         managed_episode_tombstone_matches_series, match_managed_episode_tombstone,
@@ -44,6 +49,111 @@ use crate::{
     },
     state::AppState,
 };
+
+#[derive(Default)]
+pub(super) struct LibraryQuery {
+    pub(super) sql: String,
+    arguments: Vec<String>,
+}
+
+impl LibraryQuery {
+    pub(super) fn bind(&mut self, value: impl Into<String>) -> String {
+        self.arguments.push(value.into());
+        format!("${}", self.arguments.len())
+    }
+
+    pub(super) async fn fetch(&self, pool: &sqlx::AnyPool) -> ApiResult<Vec<AnyRow>> {
+        let mut query = sqlx::query(&self.sql);
+        for value in &self.arguments {
+            query = query.bind(value.as_str());
+        }
+        query.fetch_all(pool).await.map_err(|error| {
+            tracing::error!(%error, "library query failed");
+            ApiError::internal("library query failed")
+        })
+    }
+}
+
+struct WatchScope {
+    table: &'static str,
+    key: &'static str,
+    identity: String,
+}
+
+impl WatchScope {
+    fn new(account: &str, access: &Access) -> Self {
+        if let Some(profile_id) = access.managed_profile_id() {
+            Self {
+                table: "profile_media_state",
+                key: "profile_id",
+                identity: profile_id.to_string(),
+            }
+        } else {
+            Self {
+                table: "user_media_state",
+                key: "user_id",
+                identity: account.to_owned(),
+            }
+        }
+    }
+}
+
+fn visible_file_exists(
+    access: &Access,
+    query: &mut LibraryQuery,
+    kind: &str,
+    item: &str,
+    library: Option<&str>,
+    root: Option<&str>,
+) -> String {
+    let file = Some("available_file.id");
+    let (links, parent, allowed) = match kind {
+        "movie" => (
+            "movie_files",
+            "movie_id",
+            access.movie_sql(item, file, library, root, |value| query.bind(value)),
+        ),
+        _ => (
+            "episode_files",
+            "episode_id",
+            access.episode_sql(item, file, library, root, |value| query.bind(value)),
+        ),
+    };
+    format!(
+        "EXISTS (SELECT 1 FROM {links} available_link
+         JOIN media_files available_file ON available_file.id=available_link.media_file_id
+         WHERE available_link.{parent}={item} AND available_file.scan_state='ok' AND {allowed})"
+    )
+}
+
+fn title_can_play_sql(
+    access: &Access,
+    query: &mut LibraryQuery,
+    kind: &str,
+    title: &str,
+    library: Option<&str>,
+    root: Option<&str>,
+) -> String {
+    if !access.is_scoped() {
+        return "TRUE".into();
+    }
+    let play = access.clone().for_play();
+    let movie = visible_file_exists(&play, query, "movie", title, library, root);
+    let episode = visible_file_exists(
+        &play,
+        query,
+        "episode",
+        "available_episode.id",
+        library,
+        root,
+    );
+    format!(
+        "(({kind}='movie' AND {movie}) OR ({kind} IN ('series','anime') AND EXISTS (
+            SELECT 1 FROM episodes available_episode
+            WHERE available_episode.series_id={title} AND {episode}
+         )))"
+    )
+}
 
 #[derive(Serialize)]
 pub struct LibraryItemResponse {
@@ -60,6 +170,8 @@ pub struct LibraryItemResponse {
     pub banner_url: Option<String>,
     pub backdrop_url: Option<String>,
     pub progress: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_play: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playback_state: Option<LibraryItemPlaybackStateResponse>,
     pub lifecycle: LibraryItemCardLifecycleResponse,
@@ -95,13 +207,32 @@ pub struct LibraryItemCardLifecycleResponse {
 
 pub async fn list_items(
     State(state): State<AppState>,
+    principal: CurrentPrincipal,
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<LibraryItemResponse>>> {
+    principal.require(Capability::LibraryRead)?;
+    let access = Access::load(&state, &principal).await?;
+    let watch = WatchScope::new(&principal.user_id.to_string(), &access);
     let preferred_languages = parse_language_header(&headers);
-    let rows = sqlx::query("SELECT id, title, 'movie' as type, year, CAST(runtime_seconds AS TEXT) as runtime_seconds, metadata_json, CAST(updated_at AS TEXT) as updated_at FROM movies UNION ALL SELECT id, title, library_type as type, year, CAST(NULL AS TEXT) as runtime_seconds, metadata_json, CAST(updated_at AS TEXT) as updated_at FROM series ORDER BY updated_at DESC LIMIT 200")
-        .fetch_all(&state.db_pool)
-        .await
-        .map_err(|e| crate::http::error::ApiError::internal(e.to_string()))?;
+    let mut query = LibraryQuery::default();
+    let movies = access.title_sql("'movie'", "movies.id", None, None, |v| query.bind(v));
+    let series = access.title_sql("series.library_type", "series.id", None, None, |v| {
+        query.bind(v)
+    });
+    let can_play = title_can_play_sql(&access, &mut query, "card.type", "card.id", None, None);
+    query.sql = format!(
+        "WITH cards AS (
+         SELECT id, title, 'movie' as type, year, CAST(runtime_seconds AS TEXT) as runtime_seconds,
+                metadata_json, CAST(updated_at AS TEXT) as updated_at FROM movies WHERE {movies}
+         UNION ALL
+         SELECT id, title, library_type as type, year, CAST(NULL AS TEXT) as runtime_seconds,
+                metadata_json, CAST(updated_at AS TEXT) as updated_at FROM series WHERE {series}
+         ORDER BY updated_at DESC LIMIT 200
+         )
+         SELECT card.*, CAST(CASE WHEN {can_play} THEN 1 ELSE 0 END AS BIGINT) AS can_play
+         FROM cards card ORDER BY updated_at DESC"
+    );
+    let rows = query.fetch(&state.db_pool).await?;
 
     let mut movie_ids = Vec::new();
     let mut series_ids = Vec::new();
@@ -190,30 +321,37 @@ pub async fn list_items(
         &["anilist", "tvdb", "cinemeta"],
     )
     .await?;
-    let playback_states = if let Some(user_id) = optional_user_id_from_headers(&state, &headers) {
-        load_library_item_playback_states(
-            &state.db_pool,
-            user_id,
-            &movie_ids,
-            &continuing_series_ids,
-        )
-        .await?
-    } else {
-        HashMap::new()
-    };
+    let playback_states = load_library_item_playback_states(
+        &state.db_pool,
+        &watch,
+        &access,
+        &movie_ids,
+        &continuing_series_ids,
+    )
+    .await?;
 
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let id = row.get::<String, _>("id");
         let item_type = row.get::<String, _>("type");
-        let lifecycle = resolve_library_item_card_lifecycle(&state, &id).await?;
+        let lifecycle = if access.is_scoped() {
+            LibraryItemCardLifecycleResponse::default()
+        } else {
+            resolve_library_item_card_lifecycle(&state, &id).await?
+        };
         let metadata = row
             .try_get::<String, _>("metadata_json")
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok());
         let (description, genres) =
             extract_metadata_fields(metadata.as_ref(), &preferred_languages);
-        let playback_state = playback_states.get(&id).cloned();
+        let can_play = access
+            .is_scoped()
+            .then(|| row.get::<i64, _>("can_play") != 0);
+        let playback_state = playback_states
+            .get(&id)
+            .filter(|_| can_play != Some(false))
+            .cloned();
         let progress = playback_state
             .as_ref()
             .map(library_item_playback_progress)
@@ -229,7 +367,7 @@ pub async fn list_items(
                 .ok()
                 .and_then(|s| s.parse::<i64>().ok())
                 .map(|v| v as i32),
-            metadata,
+            metadata: if access.is_scoped() { None } else { metadata },
             description,
             genres,
             poster_url: match item_type.as_str() {
@@ -248,6 +386,7 @@ pub async fn list_items(
                 _ => series_backdrops.get(&id).cloned(),
             },
             progress,
+            can_play,
             playback_state,
             lifecycle,
         });
@@ -407,6 +546,8 @@ pub struct LibraryDetailResponse {
     pub banner_url: Option<String>,
     pub backdrop_url: Option<String>,
     pub lifecycle: LibraryLifecycleResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_play: Option<bool>,
     pub files: Vec<LibraryFileResponse>,
 }
 
@@ -702,6 +843,8 @@ pub struct EpisodeResponse {
     pub description: Option<String>,
     pub thumbnail_url: Option<String>,
     pub has_file: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_play: Option<bool>,
     pub lifecycle: EpisodeLifecycleResponse,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playback_state: Option<EpisodePlaybackStateResponse>,
@@ -749,6 +892,8 @@ pub struct LibraryFileResponse {
     pub audio_codec: Option<String>,
     pub size_bytes: Option<i64>,
     pub scan_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_play: Option<bool>,
     pub source_config_id: Option<String>,
     pub extension_metadata: Option<serde_json::Value>,
     pub tracks: Vec<MediaTrackResponse>,
@@ -805,31 +950,71 @@ async fn ensure_series_episode_catalog_for_read(
     Ok(())
 }
 
+async fn require_visible_season(
+    pool: &sqlx::AnyPool,
+    access: &Access,
+    season_id: &str,
+) -> ApiResult<()> {
+    if !access.is_scoped() {
+        return Ok(());
+    }
+    let mut query = LibraryQuery::default();
+    let season = query.bind(season_id);
+    let allowed = access.episode_sql("e.id", None, None, None, |v| query.bind(v));
+    query.sql =
+        format!("SELECT e.id FROM episodes e WHERE e.season_id={season} AND {allowed} LIMIT 1");
+    if query.fetch(pool).await?.is_empty() {
+        return Err(ApiError::not_found("season not found"));
+    }
+    Ok(())
+}
+
+fn visible_episode_file_sql(access: &Access, query: &mut LibraryQuery) -> String {
+    if !access.is_scoped() {
+        return "e.has_file".into();
+    }
+    visible_file_exists(access, query, "episode", "e.id", None, None)
+}
+
 pub async fn list_seasons(
     State(state): State<AppState>,
+    principal: CurrentPrincipal,
     Path(series_id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<SeasonResponse>>> {
+    principal.require(Capability::LibraryRead)?;
+    let access = Access::load(&state, &principal).await?;
     let preferred_languages = parse_language_header(&headers);
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM series WHERE id = $1 LIMIT 1")
+    let kind: Option<String> = sqlx::query_scalar("SELECT library_type FROM series WHERE id = $1")
         .bind(&series_id)
         .fetch_optional(&state.db_pool)
         .await
         .map_err(|e| crate::http::error::ApiError::internal(e.to_string()))?;
 
-    if exists.is_none() {
-        return Err(crate::http::error::ApiError::not_found("series not found"));
+    let kind = kind.ok_or_else(|| ApiError::not_found("series not found"))?;
+    access
+        .require_title(&state.db_pool, &kind, &series_id)
+        .await?;
+    if !access.is_scoped() {
+        ensure_series_episode_catalog_for_read(&state, &series_id).await?;
     }
 
-    ensure_series_episode_catalog_for_read(&state, &series_id).await?;
-
-    let rows = sqlx::query(
-        "SELECT s.id, s.season_number, s.title, COUNT(e.id) as episode_count, COALESCE(SUM(CASE WHEN e.has_file THEN 1 ELSE 0 END), 0) as file_count FROM seasons s LEFT JOIN episodes e ON e.season_id = s.id WHERE s.series_id = $1 GROUP BY s.id ORDER BY s.season_number",
-    )
-    .bind(&series_id)
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|e| crate::http::error::ApiError::internal(e.to_string()))?;
+    let mut query = LibraryQuery::default();
+    let series = query.bind(&series_id);
+    let episodes = access.episode_sql("e.id", None, None, None, |v| query.bind(v));
+    let files = visible_episode_file_sql(&access, &mut query);
+    let hide_empty = if access.is_scoped() {
+        "HAVING COUNT(e.id)>0"
+    } else {
+        ""
+    };
+    query.sql = format!(
+        "SELECT s.id, s.season_number, s.title, COUNT(e.id) AS episode_count,
+                COALESCE(SUM(CASE WHEN {files} THEN 1 ELSE 0 END), 0) AS file_count
+         FROM seasons s LEFT JOIN episodes e ON e.season_id=s.id AND {episodes}
+         WHERE s.series_id={series} GROUP BY s.id {hide_empty} ORDER BY s.season_number"
+    );
+    let rows = query.fetch(&state.db_pool).await?;
 
     let season_ids: Vec<String> = rows.iter().map(|row| row.get::<String, _>("id")).collect();
 
@@ -881,40 +1066,59 @@ pub async fn list_seasons(
 
 pub async fn list_episodes(
     State(state): State<AppState>,
+    principal: CurrentPrincipal,
     Path(season_id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<EpisodeResponse>>> {
+    principal.require(Capability::LibraryRead)?;
+    let access = Access::load(&state, &principal).await?;
+    let watch = WatchScope::new(&principal.user_id.to_string(), &access);
     let preferred_languages = parse_language_header(&headers);
-    let series = load_series_identity_for_season(&state.db_pool, &season_id).await?;
-    ensure_series_episode_catalog_for_read(&state, &series.series_id).await?;
-    let store = ExtensionStore::new(&state.db_pool);
-    let active_episode_tombstones = load_series_episode_tombstones(
-        &store,
-        series.media_type,
-        &series.title,
-        series.year,
-        &series.external_ids,
-    )
-    .await?;
+    require_visible_season(&state.db_pool, &access, &season_id).await?;
+    let (series, active_episode_tombstones) = if access.is_scoped() {
+        (None, Vec::new())
+    } else {
+        let series = load_series_identity_for_season(&state.db_pool, &season_id).await?;
+        ensure_series_episode_catalog_for_read(&state, &series.series_id).await?;
+        let store = ExtensionStore::new(&state.db_pool);
+        let tombstones = load_series_episode_tombstones(
+            &store,
+            series.media_type,
+            &series.title,
+            series.year,
+            &series.external_ids,
+        )
+        .await?;
+        (Some(series), tombstones)
+    };
 
-    let rows = sqlx::query(
-        "SELECT e.id, e.season_number, e.episode_number, e.absolute_episode_number, e.title, e.runtime_seconds, CAST(CASE WHEN e.has_file THEN 1 ELSE 0 END AS BIGINT) AS has_file, e.metadata_json, aem.title as anime_title, aem.duration_seconds as anime_duration, aem.snapshot_url FROM episodes e LEFT JOIN anime_episode_meta aem ON aem.season_id = e.season_id AND aem.episode_number = e.episode_number WHERE e.season_id = $1 ORDER BY e.episode_number",
-    )
-    .bind(&season_id)
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|e| crate::http::error::ApiError::internal(e.to_string()))?;
+    let mut query = LibraryQuery::default();
+    let season = query.bind(&season_id);
+    let episodes = access.episode_sql("e.id", None, None, None, |v| query.bind(v));
+    let files = visible_episode_file_sql(&access, &mut query);
+    let playback = visible_episode_file_sql(&access.clone().for_play(), &mut query);
+    query.sql = format!(
+        "SELECT e.id, e.season_number, e.episode_number, e.absolute_episode_number, e.title,
+                e.runtime_seconds, CAST(CASE WHEN {files} THEN 1 ELSE 0 END AS BIGINT) AS has_file,
+                CAST(CASE WHEN {playback} THEN 1 ELSE 0 END AS BIGINT) AS can_play,
+                e.metadata_json, aem.title AS anime_title, aem.duration_seconds AS anime_duration,
+                aem.snapshot_url FROM episodes e
+         LEFT JOIN anime_episode_meta aem
+           ON aem.season_id=e.season_id AND aem.episode_number=e.episode_number
+         WHERE e.season_id={season} AND {episodes} ORDER BY e.episode_number"
+    );
+    let rows = query.fetch(&state.db_pool).await?;
 
     let episode_ids: Vec<String> = rows.iter().map(|row| row.get::<String, _>("id")).collect();
-    let playback_states = if let Some(user_id) = optional_user_id_from_headers(&state, &headers) {
-        load_episode_playback_states(&state.db_pool, user_id, &episode_ids).await?
-    } else {
+    let playback_states =
+        load_episode_playback_states(&state.db_pool, &watch, &episode_ids).await?;
+    let acquisition_projections = if access.is_scoped() {
         HashMap::new()
-    };
-    let acquisition_projections =
+    } else {
         list_library_episode_acquisition_projections(&state.db_pool, &episode_ids)
             .await
-            .map_err(|e| crate::http::error::ApiError::internal(e.to_string()))?;
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    };
     let thumbnails = load_primary_artwork(
         &state.db_pool,
         "episode",
@@ -954,11 +1158,13 @@ pub async fn list_episodes(
                         .map(|v| v as i32)
                 });
             let snapshot_url: Option<String> = row.try_get("snapshot_url").ok();
-            let thumbnail_url = thumbnails
-                .get(&id)
-                .cloned()
-                .or_else(|| snapshot_url)
-                .or_else(|| extract_episode_thumbnail(metadata_json.as_ref()));
+            let thumbnail_url = thumbnails.get(&id).cloned().or_else(|| {
+                if access.is_scoped() {
+                    None
+                } else {
+                    snapshot_url.or_else(|| extract_episode_thumbnail(metadata_json.as_ref()))
+                }
+            });
             let has_file = row
                 .try_get::<i64, _>("has_file")
                 .ok()
@@ -976,27 +1182,31 @@ pub async fn list_episodes(
                 .try_get::<i64, _>("absolute_episode_number")
                 .ok()
                 .map(|v| v as i32);
-            let blocked_in_elixir = match_managed_episode_tombstone(
-                &MediaIdentity {
-                    r#type: series.media_type,
-                    external_ids: series.external_ids.clone(),
-                    title: series.title.clone(),
-                    year: series.year,
-                    season: Some(season_number),
-                    episode: Some(episode_number),
-                },
-                &series.external_ids,
-                season_number,
-                episode_number,
-                absolute_episode_number,
-                &active_episode_tombstones,
-            )
-            .is_some();
-            let acquisition = Some(episode_acquisition_response(
-                has_file,
-                blocked_in_elixir,
-                acquisition_projections.get(&id),
-            ));
+            let blocked_in_elixir = series.as_ref().is_some_and(|series| {
+                match_managed_episode_tombstone(
+                    &MediaIdentity {
+                        r#type: series.media_type,
+                        external_ids: series.external_ids.clone(),
+                        title: series.title.clone(),
+                        year: series.year,
+                        season: Some(season_number),
+                        episode: Some(episode_number),
+                    },
+                    &series.external_ids,
+                    season_number,
+                    episode_number,
+                    absolute_episode_number,
+                    &active_episode_tombstones,
+                )
+                .is_some()
+            });
+            let acquisition = (!access.is_scoped()).then(|| {
+                episode_acquisition_response(
+                    has_file,
+                    blocked_in_elixir,
+                    acquisition_projections.get(&id),
+                )
+            });
             let playback_state = playback_states.get(&id).cloned();
 
             EpisodeResponse {
@@ -1009,10 +1219,13 @@ pub async fn list_episodes(
                 description,
                 thumbnail_url,
                 has_file,
+                can_play: access
+                    .is_scoped()
+                    .then(|| row.get::<i64, _>("can_play") != 0),
                 lifecycle: EpisodeLifecycleResponse {
                     blocked_in_elixir,
-                    can_delete_locally: has_file,
-                    can_block_in_elixir: has_file,
+                    can_delete_locally: has_file && !access.is_scoped(),
+                    can_block_in_elixir: has_file && !access.is_scoped(),
                     can_restore: blocked_in_elixir,
                 },
                 playback_state,
@@ -1026,7 +1239,8 @@ pub async fn list_episodes(
 
 async fn load_library_item_playback_states(
     pool: &sqlx::AnyPool,
-    user_id: Uuid,
+    watch: &WatchScope,
+    access: &Access,
     movie_ids: &[String],
     series_ids: &[String],
 ) -> ApiResult<HashMap<String, LibraryItemPlaybackStateResponse>> {
@@ -1040,14 +1254,16 @@ async fn load_library_item_playback_states(
                     CAST(watched_at AS TEXT) AS watched_at,
                     CAST(last_played_at AS TEXT) AS last_played_at,
                     state_source
-             FROM user_media_state
-             WHERE user_id = $1
+             FROM {}
+             WHERE {} = $1
                AND item_type = 'movie'
                AND item_id IN ({})
              ORDER BY last_played_at DESC, updated_at DESC",
+            watch.table,
+            watch.key,
             crate::db::numbered_bind_list(2, movie_ids.len()),
         );
-        let mut query = sqlx::query(&sql).bind(user_id.to_string());
+        let mut query = sqlx::query(&sql).bind(watch.identity.as_str());
         for movie_id in movie_ids {
             query = query.bind(movie_id.as_str());
         }
@@ -1066,29 +1282,41 @@ async fn load_library_item_playback_states(
     }
 
     if !series_ids.is_empty() {
-        let sql = format!(
+        let mut query = LibraryQuery::default();
+        let viewer = query.bind(&watch.identity);
+        let ids = series_ids
+            .iter()
+            .map(|id| query.bind(id))
+            .collect::<Vec<_>>()
+            .join(",");
+        let visible = if access.is_scoped() {
+            visible_file_exists(
+                &access.clone().for_play(),
+                &mut query,
+                "episode",
+                "watch.item_id",
+                None,
+                None,
+            )
+        } else {
+            "TRUE".into()
+        };
+        query.sql = format!(
             "SELECT series_id AS library_item_id, item_type, item_id,
                     series_id, season_id, resume_seconds, duration_seconds,
                     CASE WHEN watched THEN 1 ELSE 0 END AS watched,
                     CAST(watched_at AS TEXT) AS watched_at,
                     CAST(last_played_at AS TEXT) AS last_played_at,
                     state_source
-             FROM user_media_state
-             WHERE user_id = $1
+             FROM {} watch
+             WHERE {} = {viewer}
                AND item_type = 'episode'
-               AND series_id IN ({})
+               AND series_id IN ({ids})
+               AND {visible}
              ORDER BY last_played_at DESC, updated_at DESC",
-            crate::db::numbered_bind_list(2, series_ids.len()),
+            watch.table, watch.key,
         );
-        let mut query = sqlx::query(&sql).bind(user_id.to_string());
-        for series_id in series_ids {
-            query = query.bind(series_id.as_str());
-        }
-
-        let rows = query
-            .fetch_all(pool)
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let rows = query.fetch(pool).await?;
         for row in rows {
             let library_item_id: Option<String> = row.try_get("library_item_id").ok();
             let Some(library_item_id) = library_item_id.filter(|id| !id.trim().is_empty()) else {
@@ -1141,22 +1369,9 @@ fn library_item_playback_progress(state: &LibraryItemPlaybackStateResponse) -> f
     (state.resume_seconds / duration_seconds as f64).clamp(0.0, 0.98)
 }
 
-fn optional_user_id_from_headers(state: &AppState, headers: &HeaderMap) -> Option<Uuid> {
-    let raw = headers.get("authorization")?.to_str().ok()?;
-    let token = raw.strip_prefix("Bearer ")?.trim();
-    if token.is_empty() {
-        return None;
-    }
-    state
-        .auth_service
-        .verify_access_token(token)
-        .ok()
-        .map(|(user_id, _session_id)| user_id)
-}
-
 async fn load_episode_playback_states(
     pool: &sqlx::AnyPool,
-    user_id: Uuid,
+    watch: &WatchScope,
     episode_ids: &[String],
 ) -> ApiResult<HashMap<String, EpisodePlaybackStateResponse>> {
     if episode_ids.is_empty() {
@@ -1168,13 +1383,15 @@ async fn load_episode_playback_states(
                 CAST(watched_at AS TEXT) AS watched_at,
                 CAST(last_played_at AS TEXT) AS last_played_at,
                 state_source
-         FROM user_media_state
-         WHERE user_id = $1
+         FROM {}
+         WHERE {} = $1
            AND item_type = 'episode'
            AND item_id IN ({})",
+        watch.table,
+        watch.key,
         crate::db::numbered_bind_list(2, episode_ids.len()),
     );
-    let mut query = sqlx::query(&sql).bind(user_id.to_string());
+    let mut query = sqlx::query(&sql).bind(watch.identity.as_str());
     for episode_id in episode_ids {
         query = query.bind(episode_id);
     }
@@ -1331,9 +1548,13 @@ fn non_empty_provider_label(value: Option<&str>) -> Option<&str> {
 
 pub async fn season_detail(
     State(state): State<AppState>,
+    principal: CurrentPrincipal,
     Path(season_id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Json<SeasonDetailResponse>> {
+    principal.require(Capability::LibraryRead)?;
+    let access = Access::load(&state, &principal).await?;
+    require_visible_season(&state.db_pool, &access, &season_id).await?;
     let preferred_languages = parse_language_header(&headers);
     let row = sqlx::query(
         "SELECT id, series_id, season_number, title, metadata_json FROM seasons WHERE id = $1 LIMIT 1",
@@ -1395,9 +1616,12 @@ pub async fn season_detail(
 
 pub async fn detail(
     State(state): State<AppState>,
+    principal: CurrentPrincipal,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Json<LibraryDetailResponse>> {
+    principal.require(Capability::LibraryRead)?;
+    let access = Access::load(&state, &principal).await?;
     let preferred_languages = parse_language_header(&headers);
     let movie = sqlx::query(
         "SELECT id, title, year, external_imdb, external_tmdb, CAST(runtime_seconds AS TEXT) as runtime_seconds, metadata_json FROM movies WHERE id = $1 LIMIT 1",
@@ -1470,44 +1694,79 @@ pub async fn detail(
             )
         };
 
-    let files = if item_type == "movie" {
-        sqlx::query("SELECT mf.id, mf.path, mf.container, mf.video_codec, mf.audio_codec, mf.size_bytes, mf.scan_state, mf.source_config_id, mf.extension_metadata FROM media_files mf JOIN movie_files mlf ON mlf.media_file_id = mf.id WHERE mlf.movie_id = $1")
-            .bind(&id)
-            .fetch_all(&state.db_pool)
-            .await
-            .map_err(|e| crate::http::error::ApiError::internal(e.to_string()))?
-    } else {
-        sqlx::query("SELECT DISTINCT mf.id, mf.path, mf.container, mf.video_codec, mf.audio_codec, mf.size_bytes, mf.scan_state, mf.source_config_id, mf.extension_metadata FROM media_files mf JOIN episode_files ef ON ef.media_file_id = mf.id JOIN episodes e ON e.id = ef.episode_id WHERE e.series_id = $1")
-            .bind(&id)
-            .fetch_all(&state.db_pool)
-            .await
-            .map_err(|e| crate::http::error::ApiError::internal(e.to_string()))?
-    };
+    access
+        .require_title(&state.db_pool, &item_type, &id)
+        .await?;
+    let mut query = LibraryQuery::default();
+    let title_id = query.bind(&id);
+    let play = access.clone().for_play();
+    let (file_join, allowed, playable) =
+        if item_type == "movie" {
+            let allowed =
+                access.movie_sql("mlf.movie_id", Some("mf.id"), None, None, |v| query.bind(v));
+            let playable =
+                play.movie_sql("mlf.movie_id", Some("mf.id"), None, None, |v| query.bind(v));
+            (
+                "JOIN movie_files mlf ON mlf.media_file_id=mf.id WHERE mlf.movie_id",
+                allowed,
+                playable,
+            )
+        } else {
+            let allowed = access.episode_sql("e.id", Some("mf.id"), None, None, |v| query.bind(v));
+            let playable = play.episode_sql("e.id", Some("mf.id"), None, None, |v| query.bind(v));
+            ("JOIN episode_files ef ON ef.media_file_id=mf.id JOIN episodes e ON e.id=ef.episode_id
+          WHERE e.series_id", allowed, playable)
+        };
+    query.sql = format!(
+        "SELECT DISTINCT mf.id, mf.path, mf.container, mf.video_codec, mf.audio_codec,
+                mf.size_bytes, mf.scan_state, mf.source_config_id, mf.extension_metadata,
+                CAST(CASE WHEN mf.scan_state='ok' AND {playable} THEN 1 ELSE 0 END AS BIGINT) AS can_play
+         FROM media_files mf {file_join}={title_id} AND {allowed}"
+    );
+    let files = query.fetch(&state.db_pool).await?;
 
     let file_ids: Vec<String> = files.iter().map(|row| row.get::<String, _>("id")).collect();
 
     let mut tracks_by_file = load_media_tracks(&state.db_pool, &file_ids).await?;
     let mut subtitles_by_file = load_external_subtitles(&state.db_pool, &file_ids).await?;
 
-    let files = files
+    let files: Vec<_> = files
         .into_iter()
         .map(|row| {
             let file_id = row.get::<String, _>("id");
             let tracks = tracks_by_file.remove(&file_id).unwrap_or_default();
-            let external_subtitles = subtitles_by_file.remove(&file_id).unwrap_or_default();
+            let mut external_subtitles = subtitles_by_file.remove(&file_id).unwrap_or_default();
+            let scoped = access.is_scoped();
+            if scoped {
+                for subtitle in &mut external_subtitles {
+                    subtitle.path.clear();
+                }
+            }
             LibraryFileResponse {
                 id: file_id,
-                path: row.get::<String, _>("path"),
+                path: if scoped {
+                    String::new()
+                } else {
+                    row.get("path")
+                },
                 container: row.try_get::<String, _>("container").ok(),
                 video_codec: row.try_get::<String, _>("video_codec").ok(),
                 audio_codec: row.try_get::<String, _>("audio_codec").ok(),
                 size_bytes: row.try_get::<i64, _>("size_bytes").ok(),
                 scan_state: row.get::<String, _>("scan_state"),
-                source_config_id: row.try_get("source_config_id").ok(),
-                extension_metadata: row
-                    .try_get::<String, _>("extension_metadata")
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok()),
+                can_play: scoped.then(|| row.get::<i64, _>("can_play") != 0),
+                source_config_id: if scoped {
+                    None
+                } else {
+                    row.try_get("source_config_id").ok()
+                },
+                extension_metadata: if scoped {
+                    None
+                } else {
+                    row.try_get::<String, _>("extension_metadata")
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                },
                 tracks,
                 external_subtitles,
             }
@@ -1559,9 +1818,11 @@ pub async fn detail(
     let poster_url = poster_map.get(&id).cloned();
     let banner_url = banner_map.get(&id).cloned();
     let backdrop_url = backdrop_map.get(&id).cloned();
-    let lifecycle =
-        resolve_library_item_lifecycle(&state, &id, media_type, &title, year, &external_ids)
-            .await?;
+    let lifecycle = if access.is_scoped() {
+        LibraryLifecycleResponse::default()
+    } else {
+        resolve_library_item_lifecycle(&state, &id, media_type, &title, year, &external_ids).await?
+    };
 
     let response = LibraryDetailResponse {
         id,
@@ -1569,14 +1830,25 @@ pub async fn detail(
         r#type: item_type,
         year,
         runtime_seconds,
-        external_ids,
-        metadata: metadata_json,
+        external_ids: if access.is_scoped() {
+            ExternalIds::default()
+        } else {
+            external_ids
+        },
+        metadata: if access.is_scoped() {
+            None
+        } else {
+            metadata_json
+        },
         description,
         genres,
         poster_url,
         banner_url,
         backdrop_url,
         lifecycle,
+        can_play: access
+            .is_scoped()
+            .then(|| files.iter().any(|file| file.can_play == Some(true))),
         files,
     };
 
@@ -2049,7 +2321,10 @@ fn project_card_lifecycle(
     let manager_label = manager
         .filter(|m| m.manager_implementation.is_some() || m.manager_label.is_some())
         .map(|m| {
-            manager_display_name(m.manager_implementation.as_deref(), m.manager_label.as_deref())
+            manager_display_name(
+                m.manager_implementation.as_deref(),
+                m.manager_label.as_deref(),
+            )
         });
     LibraryItemCardLifecycleResponse {
         tracked_by_manager: manager.is_some(),
@@ -2198,10 +2473,7 @@ fn is_sensitive_audit_key(key: &str) -> bool {
 fn owner_can_release(owner_type: &str, has_subscription: bool, capability: &str) -> bool {
     match owner_type {
         "acquisition" => has_subscription,
-        "extension" => matches!(
-            capability,
-            "manager.remove_item" | "media.owner_release"
-        ),
+        "extension" => matches!(capability, "manager.remove_item" | "media.owner_release"),
         _ => false,
     }
 }

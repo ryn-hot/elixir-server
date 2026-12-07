@@ -12,12 +12,14 @@ use uuid::Uuid;
 use crate::{
     auth::{
         first_account::any_account_exists,
-        home_profiles::{HomeMemberStatus, HomeProfileRepository, HomeRole, ProfileType},
+        home_profiles::{
+            HomeMember, HomeMemberStatus, HomeProfileRepository, HomeRole, Profile, ProfileType,
+        },
         one_time_code::{OneTimeCode, constant_time_eq},
         sessions::{AuthSessionError, LoginContext, LoginTokens},
         tries::WaitFirst,
     },
-    authz::{AuthorizationRepository, Capability},
+    authz::Capability,
     config::SignupMode,
     db::DatabaseDriver,
     http::auth::{AccountAuthTransport, CurrentPrincipal},
@@ -29,6 +31,8 @@ use crate::{
 pub struct LoginRequest {
     pub email: String,
     pub password: String,
+    #[serde(default)]
+    pub home_id: Option<Uuid>,
     #[serde(default = "default_remember_device")]
     pub remember_device: bool,
     #[serde(default)]
@@ -102,6 +106,8 @@ pub struct SignupRequest {
     /// The first account's set-up code (`auth.signup = first_account`).
     #[serde(default)]
     pub setup_code: Option<String>,
+    #[serde(default)]
+    pub invite_code: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +143,10 @@ pub struct SessionResponse {
     pub session_expires_at: DateTime<Utc>,
     pub remember_device: bool,
     pub csrf_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family_access: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family_access_onboarding: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -158,6 +168,8 @@ pub struct ProfileSummaryResponse {
 pub struct SelectProfileRequest {
     #[serde(default)]
     pub pin: Option<String>,
+    #[serde(default)]
+    pub guardian_password: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -233,9 +245,10 @@ pub async fn login(
     let user_id = Uuid::parse_str(&user_id).map_err(|_| ApiError::internal("invalid user id"))?;
     let tokens = state
         .auth_service
-        .issue_login_tokens(
+        .issue_login_tokens_for_home(
             &state.db_pool,
             user_id,
+            body.home_id,
             login_context(
                 body.remember_device,
                 body.device_name,
@@ -256,6 +269,9 @@ pub async fn signup(
     headers: HeaderMap,
     Json(mut body): Json<SignupRequest>,
 ) -> ApiResult<Response> {
+    if let Some(invite_code) = body.invite_code.take() {
+        return signup_with_invite(&state, &headers, body, invite_code).await;
+    }
     let first_account = state.settings.auth.signup == SignupMode::FirstAccount;
     // Closed before any look at the fields, so the answer says nothing about
     // which emails have accounts.
@@ -357,7 +373,7 @@ pub async fn signup(
 
     let tokens = state
         .auth_service
-        .issue_login_tokens_in_transaction(&mut transaction, user_id, context)
+        .issue_login_tokens_in_transaction(&mut transaction, user_id, None, context)
         .await
         .map_err(map_session_error)?;
     transaction
@@ -377,6 +393,87 @@ fn signup_closed() -> ApiError {
         "This server is not taking new accounts. Ask the person who runs it.",
         None,
     )
+}
+
+async fn signup_with_invite(
+    state: &AppState,
+    headers: &HeaderMap,
+    mut body: SignupRequest,
+    invite_code: String,
+) -> ApiResult<Response> {
+    if !state.settings.auth.family_access_enabled {
+        return Err(signup_closed());
+    }
+    let email = super::family::normalize_invited_email(&body.email)?;
+    if body.password.len() < 8 {
+        return Err(ApiError::bad_request(
+            "email required and password must be at least 8 characters",
+        ));
+    }
+    let invite_home = super::family::check_signup_invite(state, &invite_code, &email).await?;
+    let password_hash = hash_password_off_thread(std::mem::take(&mut body.password)).await?;
+    let user_id = Uuid::new_v4();
+    let context = login_context(
+        body.remember_device,
+        body.device_name,
+        body.device_type,
+        body.client_name,
+        body.client_version,
+        headers,
+    );
+    let mut transaction = state
+        .db_pool
+        .begin()
+        .await
+        .map_err(|error| database_error("begin invited account signup", error))?;
+    let insert = sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
+        .bind(user_id.to_string())
+        .bind(&email)
+        .bind(password_hash)
+        .execute(&mut *transaction)
+        .await;
+    match insert {
+        Err(error) if is_unique_violation(&error) => {
+            return Err(ApiError::structured(
+                StatusCode::CONFLICT,
+                "invite_account_exists",
+                "Sign in with this account to accept the invitation.",
+                None,
+            ));
+        }
+        Err(error) => return Err(database_error("create invited account", error)),
+        Ok(_) => {}
+    }
+    let accepted = super::family::accept_signup_invite(
+        state,
+        &mut transaction,
+        invite_home,
+        &invite_code,
+        &email,
+        user_id,
+    )
+    .await?;
+    let tokens = state
+        .auth_service
+        .issue_login_tokens_in_transaction(
+            &mut transaction,
+            user_id,
+            Some(accepted.home_id),
+            context,
+        )
+        .await
+        .map_err(map_session_error)?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| database_error("commit invited account signup", error))?;
+    state.auth_service.tries().invite_code_succeeded();
+    if let Some(event_id) = accepted.event_id {
+        state
+            .auth_service
+            .publish_authorization_revocation(event_id);
+    }
+    Ok(no_store_json(TokenResponse::from(&tokens)))
 }
 
 pub async fn refresh(
@@ -423,6 +520,11 @@ pub async fn session(
     principal: CurrentPrincipal,
 ) -> ApiResult<Response> {
     require_bearer_transport(&principal)?;
+    session_response(&state, principal).await
+}
+
+async fn session_response(state: &AppState, principal: CurrentPrincipal) -> ApiResult<Response> {
+    let family_access = crate::family::enforcement_active(state).await?;
     let csrf_token = state
         .auth_service
         .csrf_token(principal.account_session_id, principal.csrf_revision)
@@ -444,6 +546,9 @@ pub async fn session(
         session_expires_at: principal.session_expires_at,
         remember_device: principal.remember_device,
         csrf_token: csrf_token.expose_secret().to_string(),
+        family_access: family_access.then_some(true),
+        family_access_onboarding: family_access
+            .then_some(state.settings.auth.family_access_enabled),
     }))
 }
 
@@ -470,10 +575,7 @@ pub async fn profiles(
             ApiError::internal("profile service unavailable")
         })?
         .into_iter()
-        .filter(|profile| {
-            profile.profile_type == ProfileType::Managed
-                || profile.user_id == Some(principal.user_id)
-        })
+        .filter(|profile| profile_selectable(profile, &membership))
         .map(|profile| ProfileSummaryResponse {
             id: profile.id,
             display_name: profile.display_name,
@@ -497,20 +599,37 @@ pub async fn select_profile(
     Json(body): Json<SelectProfileRequest>,
 ) -> ApiResult<Response> {
     require_bearer_transport(&principal)?;
-    let profile = HomeProfileRepository::new(&state.db_pool)
+    let repository = HomeProfileRepository::new(&state.db_pool);
+    let membership = repository
+        .membership(principal.home_id, principal.user_id)
+        .await
+        .map_err(|_| ApiError::internal("profile service unavailable"))?
+        .filter(|membership| membership.status == HomeMemberStatus::Active)
+        .ok_or_else(|| ApiError::unauthorized("home membership is no longer active"))?;
+    let profile = repository
         .profile(profile_id)
         .await
         .map_err(|error| {
             tracing::error!(error = %error, "failed to load selected profile");
             ApiError::internal("profile service unavailable")
         })?
-        .filter(|profile| {
-            profile.home_id == principal.home_id
-                && (profile.profile_type == ProfileType::Managed
-                    || profile.user_id == Some(principal.user_id))
-        })
+        .filter(|profile| profile_selectable(profile, &membership))
         .ok_or_else(|| ApiError::forbidden("profile is unavailable"))?;
-    let verified_pin_hash = verify_profile_pin(body.pin, profile.pin_hash.clone()).await?;
+    let guardian_required = principal.profile_id != profile.id
+        && principal.profile_type == ProfileType::Managed
+        && (crate::family::enforcement_active(&state).await?
+            || repository
+            .profile(principal.profile_id)
+            .await
+            .map_err(|_| ApiError::internal("profile service unavailable"))?
+            .is_some_and(|current| current.restriction_policy_id.is_some()));
+    let guardian_hash = if guardian_required {
+        Some(verify_account_proof(&state, principal.user_id, body.guardian_password).await?)
+    } else {
+        None
+    };
+    let verified_pin_hash =
+        verify_profile_pin(&state, profile.id, body.pin, profile.pin_hash).await?;
     let selected = state
         .auth_service
         .select_active_profile(
@@ -521,43 +640,27 @@ pub async fn select_profile(
             principal.profile_id,
             profile_id,
             verified_pin_hash.as_deref(),
+            guardian_hash.as_deref(),
         )
         .await
         .map_err(map_profile_selection_error)?;
-    let effective = AuthorizationRepository::new(&state.db_pool)
-        .load_effective(selected.profile_id, selected.role, selected.profile_type)
-        .await
-        .map_err(|error| {
-            tracing::error!(error = %error, "failed to load selected profile capabilities");
-            ApiError::internal("authorization service unavailable")
-        })?;
-    if effective.revision != selected.capability_revision {
-        return Err(ApiError::internal(
-            "authorization changed while selecting the profile",
-        ));
-    }
-    let csrf_token = state
-        .auth_service
-        .csrf_token(selected.account_session_id, selected.csrf_revision)
-        .map_err(map_session_error)?;
-    Ok(no_store_json(SessionResponse {
-        user_id: selected.user_id,
-        session_id: selected.account_session_id,
-        home_id: selected.home_id,
-        active_profile_id: selected.profile_id,
-        role: selected.role,
-        capability_revision: effective.revision,
-        capabilities: effective.capabilities.iter().collect(),
-        profile: ProfileResponse {
-            id: selected.profile_id,
-            display_name: selected.profile_display_name,
-            profile_type: selected.profile_type,
-        },
-        access_expires_at: principal.access_expires_at,
-        session_expires_at: selected.session_expires_at,
-        remember_device: selected.remember_device,
-        csrf_token: csrf_token.expose_secret().to_string(),
-    }))
+    let selected = CurrentPrincipal::with_capabilities(
+        &state,
+        selected,
+        principal.transport,
+        principal.access_expires_at,
+    )
+    .await?
+    .ok_or_else(|| ApiError::conflict("authorization changed while selecting the profile"))?;
+    session_response(&state, selected).await
+}
+
+fn profile_selectable(profile: &Profile, membership: &HomeMember) -> bool {
+    profile.home_id == membership.home_id
+        && match profile.profile_type {
+            ProfileType::Account => profile.user_id == Some(membership.user_id),
+            ProfileType::Managed => membership.role == HomeRole::Owner,
+        }
 }
 
 pub async fn start_password_reset(
@@ -566,7 +669,9 @@ pub async fn start_password_reset(
     if body.email.trim().is_empty() {
         return Err(ApiError::bad_request("email is required"));
     }
-    Ok(no_store_json(PasswordResetStartResponse { status: "accepted" }))
+    Ok(no_store_json(PasswordResetStartResponse {
+        status: "accepted",
+    }))
 }
 
 pub async fn complete_password_reset(
@@ -672,7 +777,7 @@ pub async fn complete_password_reset(
 }
 
 /// Too many tries: 429 with the whole seconds still to wait.
-fn too_many_tries(wait: WaitFirst) -> ApiError {
+pub(super) fn too_many_tries(wait: WaitFirst) -> ApiError {
     ApiError::structured(
         StatusCode::TOO_MANY_REQUESTS,
         "too_many_tries",
@@ -710,7 +815,7 @@ fn stand_in_password_hash() -> &'static str {
     })
 }
 
-async fn hash_password_off_thread(password: String) -> ApiResult<String> {
+pub(super) async fn hash_password_off_thread(password: String) -> ApiResult<String> {
     tokio::task::spawn_blocking(move || hash_password(&password))
         .await
         .map_err(|error| {
@@ -723,7 +828,7 @@ fn default_remember_device() -> bool {
     true
 }
 
-fn no_store_json<T: Serialize>(body: T) -> Response {
+pub(super) fn no_store_json<T: Serialize>(body: T) -> Response {
     let mut response = Json(body).into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -757,7 +862,7 @@ fn login_context(
     }
 }
 
-fn require_bearer_transport(principal: &CurrentPrincipal) -> ApiResult<()> {
+pub(super) fn require_bearer_transport(principal: &CurrentPrincipal) -> ApiResult<()> {
     if principal.transport != AccountAuthTransport::Bearer {
         return Err(ApiError::forbidden(
             "this account-session operation requires bearer authentication",
@@ -773,6 +878,14 @@ fn map_session_error(error: AuthSessionError) -> ApiError {
     if error.is_authentication_failure() {
         return ApiError::unauthorized("invalid refresh token or account session");
     }
+    if matches!(error, AuthSessionError::HomeUnavailable) {
+        return ApiError::structured(
+            StatusCode::FORBIDDEN,
+            "membership_unavailable",
+            "This account does not have active access to the selected home.",
+            None,
+        );
+    }
     tracing::error!(error = %error, "account-session operation failed");
     ApiError::internal("authentication service unavailable")
 }
@@ -780,6 +893,7 @@ fn map_session_error(error: AuthSessionError) -> ApiError {
 fn map_profile_selection_error(error: AuthSessionError) -> ApiError {
     match error {
         AuthSessionError::ProfileUnavailable => ApiError::forbidden("profile is unavailable"),
+        AuthSessionError::GuardianVerificationRequired => guardian_verification_required(),
         AuthSessionError::ProfileSwitchConflict => {
             ApiError::conflict("profile changed concurrently; retry the selection")
         }
@@ -788,6 +902,8 @@ fn map_profile_selection_error(error: AuthSessionError) -> ApiError {
 }
 
 async fn verify_profile_pin(
+    state: &AppState,
+    profile_id: Uuid,
     presented_pin: Option<String>,
     stored_hash: Option<String>,
 ) -> ApiResult<Option<String>> {
@@ -795,6 +911,12 @@ async fn verify_profile_pin(
         return Ok(None);
     };
     let pin = presented_pin.unwrap_or_default();
+    let scope = format!("pin:{profile_id}");
+    state
+        .auth_service
+        .tries()
+        .admit_family_proof(&scope)
+        .map_err(too_many_tries)?;
     if !(4..=12).contains(&pin.len()) || !pin.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(ApiError::forbidden("profile PIN is invalid"));
     }
@@ -818,7 +940,56 @@ async fn verify_profile_pin(
     if !verified {
         return Err(ApiError::forbidden("profile PIN is invalid"));
     }
+    state.auth_service.tries().family_proof_succeeded(&scope);
     Ok(Some(stored_hash))
+}
+
+fn guardian_verification_required() -> ApiError {
+    ApiError::structured(
+        StatusCode::FORBIDDEN,
+        "guardian_verification_required",
+        "Enter the current account password to continue.",
+        None,
+    )
+}
+
+pub(super) async fn verify_account_proof(
+    state: &AppState,
+    user_id: Uuid,
+    password: Option<String>,
+) -> ApiResult<String> {
+    let password = password
+        .filter(|password| !password.is_empty())
+        .ok_or_else(guardian_verification_required)?;
+    let scope = format!("guardian:{user_id}");
+    state
+        .auth_service
+        .tries()
+        .admit_family_proof(&scope)
+        .map_err(too_many_tries)?;
+    let stored_hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+        .bind(user_id.to_string())
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|error| database_error("load account confirmation", error))?
+        .ok_or_else(|| ApiError::unauthorized("account session is no longer valid"))?;
+    let stored_hash = tokio::task::spawn_blocking(move || {
+        verify_password(&password, &stored_hash)?;
+        Ok::<_, ApiError>(stored_hash)
+    })
+    .await
+    .map_err(|_| ApiError::internal("account verification unavailable"))?
+    .map_err(|error| match error {
+        ApiError::Unauthorized(_) => ApiError::structured(
+            StatusCode::FORBIDDEN,
+            "guardian_verification_invalid",
+            "The current account password is incorrect.",
+            None,
+        ),
+        other => other,
+    })?;
+    state.auth_service.tries().family_proof_succeeded(&scope);
+    Ok(stored_hash)
 }
 
 fn database_error(operation: &'static str, error: sqlx::Error) -> ApiError {
