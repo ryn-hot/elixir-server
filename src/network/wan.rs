@@ -1,3 +1,5 @@
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+
 use reqwest::Client;
 use uuid::Uuid;
 
@@ -137,28 +139,33 @@ async fn outside_endpoint(port: u16) -> Option<String> {
 }
 
 async fn try_upnp_map(port: u16) -> anyhow::Result<Option<String>> {
-    let handle = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
-        let gateway = igd::search_gateway(Default::default())?;
-        let local_addr = local_ipv4().unwrap_or_else(|| "0.0.0.0".parse().unwrap());
-        let socket = std::net::SocketAddrV4::new(local_addr, port);
-        let _ = gateway.add_port(
+    tokio::task::spawn_blocking(move || {
+        let Ok(gateway) = igd::search_gateway(Default::default()) else {
+            return Ok(None);
+        };
+
+        // Select the source address for this gateway without sending a packet.
+        let route = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        route.connect(gateway.addr)?;
+        let SocketAddr::V4(local_addr) = route.local_addr()? else {
+            anyhow::bail!("UPnP gateway route did not select an IPv4 address");
+        };
+        let local_ip = *local_addr.ip();
+        if local_ip.is_loopback() || local_ip.is_unspecified() {
+            anyhow::bail!("UPnP gateway route selected an unusable source address {local_ip}");
+        }
+
+        gateway.add_port(
             igd::PortMappingProtocol::TCP,
             port,
-            socket,
+            SocketAddrV4::new(local_ip, port),
             3600,
             "elixir-media",
-        );
-        if let Ok(ext) = gateway.get_external_ip() {
-            return Ok(Some(ext.to_string()));
-        }
-        // Some gateways don't support external IP; return none.
-        Ok(None)
-    });
-
-    match handle.await {
-        Ok(res) => Ok(res.unwrap_or(None)),
-        Err(_) => Ok(None),
-    }
+        )?;
+        // Some gateways don't support external IP lookup.
+        Ok(gateway.get_external_ip().ok().map(|ip| ip.to_string()))
+    })
+    .await?
 }
 
 async fn try_natpmp_map(port: u16) -> anyhow::Result<Option<String>> {
@@ -207,16 +214,6 @@ async fn fetch_public_ip() -> anyhow::Result<Option<String>> {
         }
     }
     Ok(None)
-}
-
-fn local_ipv4() -> Option<std::net::Ipv4Addr> {
-    let addrs = local_ip_address::list_afinet_netifas().ok()?;
-    for (_iface, ip) in addrs {
-        if let std::net::IpAddr::V4(v4) = ip {
-            return Some(v4);
-        }
-    }
-    None
 }
 
 fn best_lan_ipv4() -> Option<String> {
