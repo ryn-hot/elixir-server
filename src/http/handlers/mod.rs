@@ -12,6 +12,7 @@ pub mod family_annotations;
 pub mod health;
 pub mod library;
 pub mod library_catalog;
+pub mod library_curation;
 pub mod live;
 pub mod marketplace;
 pub mod media_interactions;

@@ -1,5 +1,5 @@
 //! Full, read-only local catalog. The deployed array endpoint remains in the parent module.
-use super::{LibraryItemResponse, WatchScope, parse_language_header};
+use super::{LibraryItemResponse, LibraryQuery, WatchScope, parse_language_header};
 use crate::{
     authz::Capability,
     db::DatabaseDriver,
@@ -82,7 +82,7 @@ pub struct Page<T> {
 #[derive(Serialize)]
 pub struct BrowseCard {
     #[serde(flatten)]
-    card: LibraryItemResponse,
+    pub(crate) card: LibraryItemResponse,
     added_at: String,
 }
 
@@ -363,6 +363,51 @@ async fn keys(
         next_cursor,
         total,
     })
+}
+
+pub(in crate::http::handlers) async fn curation_catalog(
+    state: &AppState,
+    access: &Access,
+    library_id: Option<String>,
+    kind: Option<String>,
+    genre: Option<String>,
+    year: Option<i32>,
+    playable: bool,
+) -> ApiResult<LibraryQuery> {
+    let query = BrowseQuery {
+        library_id,
+        kind,
+        genre,
+        year,
+        ..BrowseQuery::default()
+    };
+    let scope = Scope::resolve(&state.db_pool, &query, false, access).await?;
+    Ok(query::curation_catalog(
+        state.db_driver,
+        &scope,
+        access,
+        playable,
+    ))
+}
+
+pub(in crate::http::handlers) async fn curation_hydrate(
+    state: &AppState,
+    principal: &CurrentPrincipal,
+    headers: &HeaderMap,
+    access: &Access,
+    keys: &[(String, String)],
+) -> ApiResult<Vec<BrowseCard>> {
+    let scope = Scope::resolve(&state.db_pool, &BrowseQuery::default(), false, access).await?;
+    let watch = WatchScope::new(&principal.user_id.to_string(), access);
+    cards::hydrate(
+        &state.db_pool,
+        &watch,
+        access,
+        &scope,
+        keys,
+        &parse_language_header(headers),
+    )
+    .await
 }
 
 pub async fn items(

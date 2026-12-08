@@ -61,6 +61,7 @@ fn settings() -> Settings {
         marketplace: elixir_server::config::MarketplaceConfig::default(),
         live: elixir_server::live::config::LiveConfig::default(),
         network: elixir_server::config::NetworkConfig::default(),
+        library_curation: Default::default(),
         remote_access: elixir_server::remote_access::RemoteAccessConfig::default(),
     }
 }
@@ -208,6 +209,12 @@ fn every_route() -> BTreeMap<String, BTreeSet<String>> {
     let http = &http[..http.find("#[cfg(test)]").expect("the router file has its tests last")];
     routes_in(http, &mut routes);
     routes_in(include_str!("../src/live/mod.rs"), &mut routes);
+    routes_in(include_str!("../src/http/handlers/library_curation/collections.rs"), &mut routes);
+    routes_in(include_str!("../src/http/handlers/library_curation/playlists.rs"), &mut routes);
+    routes_in(include_str!("../src/http/handlers/library_curation/ratings.rs"), &mut routes);
+    routes_in(include_str!("../src/http/handlers/library_curation/discovery.rs"), &mut routes);
+    routes_in(include_str!("../src/http/handlers/library_curation/watchlist.rs"), &mut routes);
+    routes_in(include_str!("../src/http/handlers/library_curation/recommendation_rows.rs"), &mut routes);
     let remote = include_str!("../src/remote_access/home.rs");
     let remote_start = remote.find("pub(crate) fn routes()").expect("remote access routes");
     let remote_end = remote_start
@@ -294,6 +301,7 @@ async fn doors_every_route_of_the_router_refuses_a_request_without_a_sign_in_but
     // Mount the shop's management routes too, as its own tests do (the files are named, never
     // read).
     let mut settings = state.settings.as_ref().clone();
+    settings.library_curation.enabled = true;
     settings.marketplace.installation_management = true;
     settings.marketplace.startup_file = Some("/local/not-read/startup.json".into());
     settings.marketplace.installed_startup_file = Some("/local/not-read/installed.json".into());
@@ -419,6 +427,7 @@ fn layer_structure_faults(http_mod: &str, main_rs: &str) -> Vec<String> {
     }
     let expected = [
         "crate::remote_access::home::routes()",
+        "handlers::library_curation::routes(&state)",
         "marketplace_data_routes(&state)",
         "crate::live::router()",
         "handlers::marketplace::installation_read_routes()",

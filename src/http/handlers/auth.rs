@@ -149,6 +149,8 @@ pub struct SessionResponse {
     pub family_access_onboarding: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_access: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_curation: Option<super::library_curation::CurationCapabilities>,
 }
 
 #[derive(Serialize)]
@@ -531,6 +533,7 @@ async fn session_response(state: &AppState, principal: CurrentPrincipal) -> ApiR
         .auth_service
         .csrf_token(principal.account_session_id, principal.csrf_revision)
         .map_err(map_session_error)?;
+    let library_curation = super::library_curation::capabilities(state, &principal);
     Ok(no_store_json(SessionResponse {
         user_id: principal.user_id,
         session_id: principal.account_session_id,
@@ -552,6 +555,7 @@ async fn session_response(state: &AppState, principal: CurrentPrincipal) -> ApiR
         family_access_onboarding: family_access
             .then_some(state.settings.auth.family_access_enabled),
         remote_access: state.remote_access.enabled().then_some(true),
+        library_curation,
     }))
 }
 

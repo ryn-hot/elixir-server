@@ -104,6 +104,7 @@ pub(crate) fn test_settings_with_db() -> Settings {
         marketplace: crate::config::MarketplaceConfig::default(),
         live: crate::live::config::LiveConfig::default(),
         network: crate::config::NetworkConfig::default(),
+        library_curation: Default::default(),
         remote_access: crate::remote_access::RemoteAccessConfig::default(),
     }
 }

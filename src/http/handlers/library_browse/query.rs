@@ -1,6 +1,6 @@
 //! Build a keyset page over distinct catalog identities. Only server-owned SQL fragments enter
 //! the statement; search strings, positions, and catalog identifiers are always bound values.
-use super::super::{LibraryQuery, WatchScope, visible_file_exists};
+use super::super::{LibraryQuery, WatchScope, playable_title_sql, visible_file_exists};
 use super::{Access, DatabaseDriver, Order, Position, Scope, Sort, View};
 
 const CATALOG: &str = "catalog AS (
@@ -84,18 +84,12 @@ fn genre_predicate(driver: DatabaseDriver, bind: &str) -> String {
     }
 }
 
-pub(super) fn build(
-    driver: DatabaseDriver,
+fn catalog_filters(
+    q: &mut LibraryQuery,
     scope: &Scope,
-    watch: &WatchScope,
     access: &Access,
-    position: Option<&Position>,
-    limit: usize,
-    count: bool,
-) -> LibraryQuery {
-    let mut q = LibraryQuery::default();
-    let mut ctes = vec![CATALOG.to_string()];
-    add_observations(&mut q, scope, access, &mut ctes);
+    driver: DatabaseDriver,
+) -> Vec<String> {
     let library = scope.library_id.as_deref();
     let root = scope.root_id.as_deref();
     let mut filters = vec![access.title_sql("c.kind", "c.id", library, root, |v| q.bind(v))];
@@ -124,6 +118,66 @@ pub(super) fn build(
     if let Some(genre) = &scope.genre {
         filters.push(genre_predicate(driver, &q.bind(genre)));
     }
+    let slash = separator(driver, "o.tail");
+    if !scope.folders
+        && (scope.root_id.is_some() || (scope.library_id.is_some() && !scope.default_library))
+    {
+        let direct = if scope.root_id.is_some() {
+            format!(" AND {slash}=0 AND o.tail<>''")
+        } else {
+            String::new()
+        };
+        filters.push(format!(
+            "EXISTS (SELECT 1 FROM observed o WHERE o.id=c.id AND o.kind=c.kind{direct})"
+        ));
+    }
+    filters
+}
+
+pub(super) fn curation_catalog(
+    driver: DatabaseDriver,
+    scope: &Scope,
+    access: &Access,
+    playable: bool,
+) -> LibraryQuery {
+    let mut q = LibraryQuery::default();
+    let mut ctes = vec![CATALOG.to_string()];
+    add_observations(&mut q, scope, access, &mut ctes);
+    let mut filters = catalog_filters(&mut q, scope, access, driver);
+    if playable {
+        filters.push(playable_title_sql(
+            access,
+            &mut q,
+            "c.kind",
+            "c.id",
+            scope.library_id.as_deref(),
+            None,
+        ));
+    }
+    q.sql = format!(
+        "WITH {} SELECT c.kind,c.id,c.title,c.year,CAST(c.added AS TEXT) AS added,c.metadata_json
+         FROM catalog c WHERE {}",
+        ctes.join(", "),
+        filters.join(" AND ")
+    );
+    q
+}
+
+pub(super) fn build(
+    driver: DatabaseDriver,
+    scope: &Scope,
+    watch: &WatchScope,
+    access: &Access,
+    position: Option<&Position>,
+    limit: usize,
+    count: bool,
+) -> LibraryQuery {
+    let mut q = LibraryQuery::default();
+    let mut ctes = vec![CATALOG.to_string()];
+    add_observations(&mut q, scope, access, &mut ctes);
+    let library = scope.library_id.as_deref();
+    let root = scope.root_id.as_deref();
+    let filters = catalog_filters(&mut q, scope, access, driver);
     let mut joins = "";
     if scope.view == View::ContinueWatching {
         let viewer = q.bind(&watch.identity);
@@ -162,18 +216,6 @@ pub(super) fn build(
         missing = "CAST(CASE WHEN c.year IS NULL THEN 1 ELSE 0 END AS BIGINT)";
     }
     let slash = separator(driver, "o.tail");
-    if !scope.folders
-        && (scope.root_id.is_some() || (scope.library_id.is_some() && !scope.default_library))
-    {
-        let direct = if scope.root_id.is_some() {
-            format!(" AND {slash}=0 AND o.tail<>''")
-        } else {
-            String::new()
-        };
-        filters.push(format!(
-            "EXISTS (SELECT 1 FROM observed o WHERE o.id=c.id AND o.kind=c.kind{direct})"
-        ));
-    }
     let predicates = filters.join(" AND ");
     if scope.folders {
         ctes.push(format!(

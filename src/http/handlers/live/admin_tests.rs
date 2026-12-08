@@ -965,6 +965,7 @@ fn settings() -> Settings {
             ..LiveConfig::default()
         },
         network: crate::config::NetworkConfig::default(),
+        library_curation: Default::default(),
         remote_access: crate::remote_access::RemoteAccessConfig::default(),
     }
 }

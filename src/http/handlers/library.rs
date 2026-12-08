@@ -57,6 +57,10 @@ pub(super) struct LibraryQuery {
 }
 
 impl LibraryQuery {
+    pub(super) fn into_parts(self) -> (String, Vec<String>) {
+        (self.sql, self.arguments)
+    }
+
     pub(super) fn bind(&mut self, value: impl Into<String>) -> String {
         self.arguments.push(value.into());
         format!("${}", self.arguments.len())
@@ -74,14 +78,14 @@ impl LibraryQuery {
     }
 }
 
-struct WatchScope {
-    table: &'static str,
-    key: &'static str,
-    identity: String,
+pub(super) struct WatchScope {
+    pub(super) table: &'static str,
+    pub(super) key: &'static str,
+    pub(super) identity: String,
 }
 
 impl WatchScope {
-    fn new(account: &str, access: &Access) -> Self {
+    pub(super) fn new(account: &str, access: &Access) -> Self {
         if let Some(profile_id) = access.managed_profile_id() {
             Self {
                 table: "profile_media_state",
@@ -98,7 +102,7 @@ impl WatchScope {
     }
 }
 
-fn visible_file_exists(
+pub(super) fn visible_file_exists(
     access: &Access,
     query: &mut LibraryQuery,
     kind: &str,
@@ -137,6 +141,17 @@ fn title_can_play_sql(
     if !access.is_scoped() {
         return "TRUE".into();
     }
+    playable_title_sql(access, query, kind, title, library, root)
+}
+
+pub(super) fn playable_title_sql(
+    access: &Access,
+    query: &mut LibraryQuery,
+    kind: &str,
+    title: &str,
+    library: Option<&str>,
+    root: Option<&str>,
+) -> String {
     let play = access.clone().for_play();
     let movie = visible_file_exists(&play, query, "movie", title, library, root);
     let episode = visible_file_exists(

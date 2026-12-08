@@ -320,6 +320,17 @@ fn family_route(method: &Method, pattern: &str) -> bool {
                 | "/api/v1/libraries/:id/folder-roots"
                 | "/api/v1/library/items"
                 | "/api/v1/library/browse"
+                | "/api/v1/library/collections"
+                | "/api/v1/library/collections/:id"
+                | "/api/v1/library/collections/:id/items"
+                | "/api/v1/playlists"
+                | "/api/v1/playlists/:id"
+                | "/api/v1/playlists/:id/entries"
+                | "/api/v1/items/:item_type/:item_id/my-rating"
+                | "/api/v1/library/discover"
+                | "/api/v1/library/discover/genres"
+                | "/api/v1/library/recommendation-rows"
+                | "/api/v1/watchlist"
                 | "/api/v1/library/folders"
                 | "/api/v1/library/items/:id"
                 | "/api/v1/library/series/:id/seasons"
@@ -348,14 +359,28 @@ fn family_route(method: &Method, pattern: &str) -> bool {
                 | "/api/v1/items/:item_type/:item_id/watch-state/watched"
                 | "/api/v1/items/:item_type/:item_id/watch-state/unwatched"
                 | "/api/v1/items/:item_type/:item_id/watch-state/reset"
+                | "/api/v1/playlists"
+                | "/api/v1/playlists/:id/entries"
+                | "/api/v1/watchlist/entries"
                 | "/api/v1/play"
                 | "/api/v1/sessions/:id/seek"
                 | "/api/v1/sessions/:id/heartbeat"
                 | "/api/v1/sessions/:id/progress"
                 | "/api/v1/sessions/:id/end"
         ),
-        Method::PUT => pattern == "/api/v1/profile/playback-interactions",
-        Method::DELETE => pattern == "/api/v1/remote-access/devices/:id",
+        Method::PUT => matches!(
+            pattern,
+            "/api/v1/profile/playback-interactions" | "/api/v1/items/:item_type/:item_id/my-rating"
+        ),
+        Method::PATCH => matches!(pattern, "/api/v1/playlists/:id" | "/api/v1/playlists/:id/entries/:entry_id"),
+        Method::DELETE => matches!(
+            pattern,
+            "/api/v1/remote-access/devices/:id"
+                | "/api/v1/playlists/:id"
+                | "/api/v1/playlists/:id/entries/:entry_id"
+                | "/api/v1/items/:item_type/:item_id/my-rating"
+                | "/api/v1/watchlist/entries/:id"
+        ),
         _ => false,
     }
 }

@@ -46,6 +46,8 @@ pub struct Settings {
     #[serde(default)]
     pub marketplace: MarketplaceConfig,
     #[serde(default)]
+    pub library_curation: LibraryCurationConfig,
+    #[serde(default)]
     pub remote_access: crate::remote_access::RemoteAccessConfig,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
@@ -68,10 +70,18 @@ impl Default for Settings {
             media_interactions: MediaInteractionsConfig::default(),
             live: LiveConfig::default(),
             marketplace: MarketplaceConfig::default(),
+            library_curation: LibraryCurationConfig::default(),
             remote_access: crate::remote_access::RemoteAccessConfig::default(),
             telemetry: TelemetryConfig::default(),
         }
     }
+}
+
+/// Optional user-facing organization and discovery over the local catalog.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LibraryCurationConfig {
+    pub enabled: bool,
 }
 
 /// Operator-owned startup input only. No HTTP settings mutation can select a
