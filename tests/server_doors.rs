@@ -215,6 +215,7 @@ fn every_route() -> BTreeMap<String, BTreeSet<String>> {
     routes_in(include_str!("../src/http/handlers/library_curation/discovery.rs"), &mut routes);
     routes_in(include_str!("../src/http/handlers/library_curation/watchlist.rs"), &mut routes);
     routes_in(include_str!("../src/http/handlers/library_curation/recommendation_rows.rs"), &mut routes);
+    routes_in(include_str!("../src/http/handlers/metadata_overrides.rs"), &mut routes);
     let remote = include_str!("../src/remote_access/home.rs");
     let remote_start = remote.find("pub(crate) fn routes()").expect("remote access routes");
     let remote_end = remote_start
@@ -428,6 +429,7 @@ fn layer_structure_faults(http_mod: &str, main_rs: &str) -> Vec<String> {
     let expected = [
         "crate::remote_access::home::routes()",
         "handlers::library_curation::routes(&state)",
+        "handlers::metadata_overrides::routes(&state)",
         "marketplace_data_routes(&state)",
         "crate::live::router()",
         "handlers::marketplace::installation_read_routes()",

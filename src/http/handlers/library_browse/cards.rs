@@ -8,7 +8,9 @@ use super::super::{
     title_can_play_sql, visible_file_exists,
 };
 use super::{Access, ApiResult, BrowseCard, Scope, internal};
-use crate::db::numbered_bind_list;
+use crate::{
+    db::numbered_bind_list, http::handlers::metadata_overrides::load_display, state::AppState,
+};
 use serde_json::Value;
 use sqlx::{AnyPool, Row, any::AnyRow};
 use std::collections::HashMap;
@@ -218,7 +220,8 @@ async fn managers(
 }
 
 pub(super) async fn hydrate(
-    pool: &AnyPool,
+    state: &AppState,
+    home_id: Uuid,
     watch: &WatchScope,
     access: &Access,
     scope: &Scope,
@@ -228,6 +231,7 @@ pub(super) async fn hydrate(
     if keys.is_empty() {
         return Ok(Vec::new());
     }
+    let pool = &state.db_pool;
     let ids: Vec<_> = keys.iter().map(|(_, id)| id.as_str()).collect();
     let mut query = LibraryQuery::default();
     let list = ids
@@ -268,6 +272,7 @@ pub(super) async fn hydrate(
     } else {
         (owners(pool, &ids).await?, managers(pool, &ids).await?)
     };
+    let mut display = load_display(state, home_id, keys).await?;
     let mut items = Vec::with_capacity(keys.len());
     for key in keys {
         // A concurrent deletion may remove a title after its page was selected.
@@ -286,7 +291,7 @@ pub(super) async fn hydrate(
             .map(library_item_playback_progress)
             .unwrap_or_default();
         let mut art = |kind: &str| urls.remove(&(media_key.clone(), kind.to_owned()));
-        items.push(BrowseCard {
+        let mut item = BrowseCard {
             added_at: row.get("added_at"),
             card: LibraryItemResponse {
                 id: id.clone(),
@@ -319,7 +324,11 @@ pub(super) async fn hydrate(
                     )
                 },
             },
-        });
+        };
+        if let Some(overrides) = display.remove(key) {
+            item.card.apply_display_override(overrides);
+        }
+        items.push(item);
     }
     Ok(items)
 }

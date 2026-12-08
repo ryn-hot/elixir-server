@@ -326,6 +326,7 @@ pub(super) fn route_allowed(lane: Lane, method: &Method, path: &str) -> bool {
                 | ["api", "v1", "library", "series", _, "seasons"]
                 | ["api", "v1", "library", "seasons", _, "episodes"]
                 | ["api", "v1", "artwork", _]
+                | ["api", "v1", "library", "metadata-artwork", _]
                 | ["api", "v1", "items", _, _, "segments" | "watch-state"]
                 | ["api", "v1", "profile", "playback" | "playback-interactions"]
                 | ["api", "v1", "sessions", _]

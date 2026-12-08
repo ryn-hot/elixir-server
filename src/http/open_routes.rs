@@ -338,6 +338,7 @@ fn family_route(method: &Method, pattern: &str) -> bool {
                 | "/api/v1/library/seasons/:id/episodes"
                 | "/api/v1/library/episodes/:id"
                 | "/api/v1/artwork/:id"
+                | "/api/v1/library/metadata-artwork/:id"
                 | "/api/v1/items/:item_type/:item_id/segments"
                 | "/api/v1/items/:item_type/:item_id/watch-state"
                 | "/api/v1/profile/playback"

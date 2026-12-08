@@ -17,6 +17,7 @@ use crate::{
     http::{
         auth::CurrentPrincipal,
         error::{ApiError, ApiResult},
+        handlers::metadata_overrides::load_display,
     },
     state::AppState,
 };
@@ -427,7 +428,7 @@ impl EntryProjection {
         })
     }
 
-    fn render(self, card: &Value) -> Value {
+    fn render(self, card: &Value, episode_title: Option<&str>) -> Value {
         let play = self.playable.then(|| {
             if self.episode.is_some() {
                 json!({"media_item_id": self.card_key.1, "preferred_episode_id": self.item_id})
@@ -436,7 +437,12 @@ impl EntryProjection {
             }
         });
         let display = match self.episode {
-            Some(episode) => json!({"series": card, "episode": episode}),
+            Some(mut episode) => {
+                if let Some(title) = episode_title {
+                    episode["title"] = Value::String(title.to_owned());
+                }
+                json!({"series": card, "episode": episode})
+            }
             None => card.clone(),
         };
         json!({
@@ -467,10 +473,21 @@ async fn hydrate_entries(
         let key = (card.card.r#type.clone(), card.card.id.clone());
         cards.insert(key, serde_json::to_value(card).map_err(internal)?);
     }
+    let mut episode_keys: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.episode.is_some())
+        .map(|entry| (entry.item_type.clone(), entry.item_id.clone()))
+        .collect();
+    episode_keys.sort_unstable();
+    episode_keys.dedup();
+    let episode_display = load_display(state, principal.home_id, &episode_keys).await?;
     let mut result = Vec::with_capacity(entries.len());
     for entry in entries {
         let card = cards.get(&entry.card_key).ok_or_else(conflict)?;
-        result.push(entry.render(card));
+        let title = episode_display
+            .get(&(entry.item_type.clone(), entry.item_id.clone()))
+            .and_then(|entry| entry.fields.title.as_deref());
+        result.push(entry.render(card, title));
     }
     Ok(result)
 }

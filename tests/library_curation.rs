@@ -36,6 +36,7 @@ const WATCHLIST: &str = "/api/v1/watchlist";
 const WATCHLIST_ENTRIES: &str = "/api/v1/watchlist/entries";
 const ROWS: &str = "/api/v1/library/recommendation-rows";
 const LEGACY: &str = "/api/v1/library/items";
+const METADATA_BATCH: &str = "/api/v1/library/metadata-overrides/batch";
 
 struct Fixture {
     directory: TempDir,
@@ -458,6 +459,7 @@ async fn rollout_flag_gates_curation_without_changing_legacy_library() -> Result
         WATCHLIST.to_owned(),
         format!("{ROWS}?surface=home"),
         format!("/api/v1/items/movie/{movie}/my-rating"),
+        format!("/api/v1/items/movie/{movie}/metadata-overrides"),
     ] {
         assert_eq!(
             send(&fixture.app, Method::GET, &path, None, None)
@@ -1293,6 +1295,324 @@ async fn exercise_recommendation_rows(fixture: &Fixture) -> Result<()> {
 }
 
 #[tokio::test]
+async fn metadata_display_overrides_leave_canonical_data_and_access_intact() -> Result<()> {
+    exercise_metadata_overrides(&Fixture::new(true, true).await?).await
+}
+
+async fn metadata_artwork(
+    fixture: &Fixture,
+    path: &str,
+    revision: i64,
+    color: [u8; 3],
+) -> Result<Value> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb(color)))
+        .write_to(&mut bytes, image::ImageFormat::Png)?;
+    let request = Request::put(format!("{path}/artwork?expected_revision={revision}"))
+        .header(header::AUTHORIZATION, format!("Bearer {}", fixture.bearer))
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(Body::from(bytes.into_inner()))?;
+    let response = fixture.app.clone().oneshot(request).await?;
+    let status = response.status();
+    let value = json_body(response).await?;
+    assert!(
+        status.is_success(),
+        "artwork upload returned {status}: {value}"
+    );
+    Ok(value)
+}
+
+async fn exercise_metadata_overrides(fixture: &Fixture) -> Result<()> {
+    let movie = fixture
+        .seed_movie("Canonical fixture film", &["Mystery"], true)
+        .await?;
+    let neighbor = fixture
+        .seed_movie("Another canonical film", &["Comedy"], true)
+        .await?;
+    let (show, episode) = fixture.seed_series().await?;
+    let child = fixture.create_profile(&["movies"]).await?;
+    let session = fixture.get(SESSION).await?;
+    let owner = session["active_profile_id"]
+        .as_str()
+        .context("owner profile ID")?;
+    assert_eq!(session["library_curation"]["metadata_overrides"], true);
+    let path = format!("/api/v1/items/movie/{movie}/metadata-overrides");
+    let details = format!("{LEGACY}/{movie}");
+    let artwork = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO artwork_refs(id,owner_type,owner_id,kind,url,provider)
+         VALUES($1,'movie',$2,'poster','https://art.example.test/original-poster.png','cinemeta')",
+    )
+    .bind(artwork.to_string())
+    .bind(&movie)
+    .execute(&fixture.state.db_pool)
+    .await?;
+    let provider_art = format!("/api/v1/artwork/{artwork}");
+    let original = fixture.get(&details).await?;
+    assert_eq!(original["title"], "Canonical fixture film");
+    assert_eq!(original["metadata"]["vote_average"], 7.7);
+    assert_eq!(original["poster_url"], provider_art);
+    let acquisition = seed_active_import(fixture).await?;
+    let active_import = acquisition_snapshot(fixture, &acquisition).await?;
+    let baseline = fixture.baseline_counts().await?;
+    let empty = fixture.get(&path).await?;
+    assert_eq!(empty["revision"], 0);
+    assert_eq!(empty["fields"], json!({}));
+    assert_eq!(
+        send(&fixture.app, Method::GET, &path, None, None)
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        fixture
+            .request(
+                Method::GET,
+                &format!("/api/v1/items/series/{movie}/metadata-overrides"),
+                None
+            )
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND,
+    );
+    let preview = fixture.success(
+        Method::POST, &format!("{path}/import/preview"),
+        Some(json!({"nfo": "<movie><title>Preview only</title><plot>Pending notes</plot><genre>Drama</genre></movie>"})),
+    ).await?;
+    assert_eq!(preview["fields"]["title"], "Preview only");
+    for nfo in [
+        "<tvshow><title>Wrong target</title></tvshow>",
+        "<movie><title>Malformed</movie>",
+        "<!DOCTYPE movie><movie><title>Invalid declaration</title></movie>",
+    ] {
+        expect_error(
+            fixture
+                .request(
+                    Method::POST,
+                    &format!("{path}/import/preview"),
+                    Some(json!({"nfo":nfo})),
+                )
+                .await?,
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        )
+        .await?;
+    }
+    let episode_preview = fixture
+        .success(
+            Method::POST,
+            &format!("/api/v1/items/episode/{episode}/metadata-overrides/import/preview"),
+            Some(json!({"nfo":"<episodedetails><title>Episode preview</title></episodedetails>"})),
+        )
+        .await?;
+    assert_eq!(episode_preview["fields"]["title"], "Episode preview");
+    assert_eq!(fixture.get(&path).await?, empty);
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM library_metadata_overrides WHERE item_id=$1")
+            .bind(&movie)
+            .fetch_one(&fixture.state.db_pool)
+            .await?;
+    assert_eq!(rows, 0);
+
+    let fields = json!({"title":"Display fixture film","description":"Local notes","year":2024,"genres":["Drama"]});
+    let text = fixture
+        .success(
+            Method::PUT,
+            &path,
+            Some(json!({"expected_revision":0,"fields":fields})),
+        )
+        .await?;
+    assert_eq!(text["fields"], fields);
+    expect_error(
+        fixture
+            .request(
+                Method::PUT,
+                &path,
+                Some(json!({"expected_revision":0,"fields":{}})),
+            )
+            .await?,
+        StatusCode::CONFLICT,
+        "curation_revision_conflict",
+    )
+    .await?;
+    expect_error(
+        fixture.request(Method::PUT, METADATA_BATCH, Some(json!({"edits":[
+            {"type":"movie","id":movie,"expected_revision":revision(&text)?,"fields":{"title":"Must roll back"}},
+            {"type":"movie","id":neighbor,"expected_revision":99,"fields":{"title":"Stale"}},
+        ]}))).await?,
+        StatusCode::CONFLICT, "curation_revision_conflict",
+    ).await?;
+    assert_eq!(fixture.get(&path).await?, text);
+    let batch = fixture.success(Method::PUT, METADATA_BATCH, Some(json!({"edits":[
+        {"type":"movie","id":movie,"expected_revision":revision(&text)?,"fields":fields},
+        {"type":"movie","id":neighbor,"expected_revision":0,"fields":{"title":"Second display title"}},
+    ]}))).await?;
+    assert_eq!(items(&batch)?.len(), 2);
+    let neighbor_edit = items(&batch)?
+        .iter()
+        .find(|item| item["id"] == neighbor)
+        .context("other item in the batch")?;
+    assert_eq!(neighbor_edit["fields"]["title"], "Second display title");
+
+    let text = fixture.get(&path).await?;
+    let first = metadata_artwork(fixture, &path, revision(&text)?, [255, 0, 0]).await?;
+    let first_url = first["artwork_url"]
+        .as_str()
+        .context("initial override artwork URL")?;
+    let second = metadata_artwork(fixture, &path, revision(&first)?, [0, 0, 255]).await?;
+    let current_url = second["artwork_url"]
+        .as_str()
+        .context("replacement artwork URL")?;
+    assert_ne!(first_url, current_url);
+    assert!(current_url.starts_with("/api/v1/library/metadata-artwork/"));
+    assert_eq!(second["fields"], fields);
+    assert_eq!(
+        fixture
+            .request(Method::GET, first_url, None)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND,
+    );
+    let hidden = metadata_artwork(
+        fixture,
+        &format!("/api/v1/items/series/{show}/metadata-overrides"),
+        0,
+        [0, 255, 0],
+    )
+    .await?;
+    let hidden_url = hidden["artwork_url"]
+        .as_str()
+        .context("restricted artwork URL")?;
+    assert_eq!(
+        send(&fixture.app, Method::GET, current_url, None, None)
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED,
+    );
+    let image = fixture.request(Method::GET, current_url, None).await?;
+    assert_eq!(image.status(), StatusCode::OK);
+    assert_eq!(image.headers()[header::CONTENT_TYPE], "image/jpeg");
+    let image = body::to_bytes(image.into_body(), 5 * 1024 * 1024).await?;
+    let pixel = image::load_from_memory(&image)?.to_rgb8().get_pixel(0, 0).0;
+    assert!(
+        pixel
+            .into_iter()
+            .zip([0, 0, 255])
+            .all(|(actual, target)| actual.abs_diff(target) <= 8),
+        "replacement JPEG did not retain the blue fixture color: {pixel:?}",
+    );
+    let edited = fixture.get(&details).await?;
+    for key in ["id", "external_ids", "files", "metadata"] {
+        assert_eq!(edited[key], original[key]);
+    }
+    assert_eq!(edited["title"], fields["title"]);
+    assert_eq!(edited["description"], fields["description"]);
+    assert_eq!(edited["year"], fields["year"]);
+    assert_eq!(edited["genres"], fields["genres"]);
+    assert_eq!(edited["poster_url"], current_url);
+    let browse = fixture
+        .get("/api/v1/library/browse?q=Canonical%20fixture%20film")
+        .await?;
+    assert_eq!(items(&browse)?.len(), 1);
+    assert_eq!(items(&browse)?[0]["id"], movie);
+    assert_eq!(items(&browse)?[0]["title"], fields["title"]);
+    assert_eq!(items(&browse)?[0]["poster_url"], current_url);
+    let legacy = fixture.get(LEGACY).await?;
+    let card = legacy
+        .as_array()
+        .context("legacy cards")?
+        .iter()
+        .find(|card| card["id"] == movie)
+        .context("legacy movie card")?;
+    assert_eq!(card["title"], fields["title"]);
+    assert_eq!(card["poster_url"], current_url);
+    for table in ["movies", "media_items"] {
+        let (title, year, metadata): (String, i64, String) = sqlx::query_as(&format!(
+            "SELECT title,CAST(year AS BIGINT),metadata_json FROM {table} WHERE id=$1"
+        ))
+        .bind(&movie)
+        .fetch_one(&fixture.state.db_pool)
+        .await?;
+        assert_eq!(Some(title.as_str()), original["title"].as_str());
+        assert_eq!(year, 2025);
+        assert_eq!(
+            serde_json::from_str::<Value>(&metadata)?,
+            original["metadata"]
+        );
+    }
+
+    fixture.select_profile(&child).await?;
+    assert_eq!(
+        fixture.request(Method::GET, &path, None).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(fixture.get(&details).await?["title"], fields["title"]);
+    assert_eq!(
+        fixture
+            .request(Method::GET, current_url, None)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture
+            .request(Method::GET, hidden_url, None)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    fixture.select_profile(owner).await?;
+
+    let upstream = json!({"overview":"Provider refresh","genres":["Thriller"],"vote_average":8.4});
+    for table in ["movies", "media_items"] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET title='Refreshed canonical title',year=2026,metadata_json=$2 WHERE id=$1"
+        )).bind(&movie).bind(upstream.to_string()).execute(&fixture.state.db_pool).await?;
+    }
+    assert_eq!(fixture.get(&details).await?["title"], fields["title"]);
+    let cleared_text = fixture
+        .success(
+            Method::PUT,
+            &path,
+            Some(json!({"expected_revision":revision(&second)?,"fields":{}})),
+        )
+        .await?;
+    assert_eq!(cleared_text["artwork_url"], current_url);
+    let inherited = fixture.get(&details).await?;
+    assert_eq!(inherited["title"], "Refreshed canonical title");
+    assert_eq!(inherited["description"], upstream["overview"]);
+    assert_eq!(inherited["genres"], upstream["genres"]);
+    assert_eq!(inherited["metadata"], upstream);
+    let cleared_art = fixture
+        .success(
+            Method::DELETE,
+            &format!(
+                "{path}/artwork?expected_revision={}",
+                revision(&cleared_text)?
+            ),
+            None,
+        )
+        .await?;
+    assert!(cleared_art.get("artwork_url").is_none());
+    assert_eq!(fixture.get(&details).await?["poster_url"], provider_art);
+    assert_eq!(fixture.baseline_counts().await?, baseline);
+    assert_eq!(
+        acquisition_snapshot(fixture, &acquisition).await?,
+        active_import
+    );
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(25),
+            fixture.metadata_listener.accept()
+        )
+        .await
+        .is_err(),
+        "metadata curation contacted the provider",
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn discovery_pages_a_large_local_catalog_without_duplicate_titles() -> Result<()> {
     let fixture = Fixture::new(true, false).await?;
     for number in 0..115 {
@@ -1377,5 +1697,6 @@ async fn local_discovery_uses_the_same_contract_on_postgres() -> Result<()> {
     let fixture = Fixture::with_database(true, true, &url).await?;
     exercise_local_discovery(&fixture).await?;
     exercise_watchlist(&fixture).await?;
-    exercise_recommendation_rows(&fixture).await
+    exercise_recommendation_rows(&fixture).await?;
+    exercise_metadata_overrides(&fixture).await
 }

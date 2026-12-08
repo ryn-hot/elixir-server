@@ -19,6 +19,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/settings", get(handlers::settings::settings))
         .merge(crate::remote_access::home::routes())
         .merge(handlers::library_curation::routes(&state))
+        .merge(handlers::metadata_overrides::routes(&state))
         .route(
             "/api/v1/marketplace/settings",
             get(handlers::marketplace::settings)

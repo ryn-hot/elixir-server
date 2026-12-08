@@ -51,7 +51,7 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
         .layer(middleware::from_fn_with_state(state.clone(), private))
 }
 
-async fn private(
+pub(super) async fn private(
     State(state): State<AppState>,
     request: Request,
     next: middleware::Next,
@@ -101,6 +101,7 @@ pub struct CurationCapabilities {
     discovery: bool,
     watchlist: bool,
     recommendation_rows: bool,
+    metadata_overrides: bool,
 }
 
 pub(super) fn capabilities(
@@ -116,6 +117,7 @@ pub(super) fn capabilities(
             discovery: true,
             watchlist: true,
             recommendation_rows: true,
+            metadata_overrides: true,
         })
 }
 
@@ -146,7 +148,7 @@ async fn can_edit(state: &AppState, principal: &CurrentPrincipal) -> bool {
         && require_server_owner(state, principal).await.is_ok()
 }
 
-async fn mutate(
+pub(super) async fn mutate(
     state: &AppState,
     principal: &CurrentPrincipal,
     headers: &HeaderMap,
@@ -337,7 +339,7 @@ fn visible_sql(access: &Access, sql: &mut Sql, kind: &str, id: &str, playable: b
     )
 }
 
-async fn item_visible(
+pub(super) async fn item_visible(
     db: &mut AnyConnection,
     access: &Access,
     kind: &str,

@@ -16,6 +16,7 @@ use std::{
 use tokio::fs;
 use uuid::Uuid;
 
+use super::metadata_overrides::{DisplayOverride, load_display};
 use crate::{
     acquisition::episode_state::{
         LibraryEpisodeAcquisitionProjection, LibraryEpisodeAcquisitionState,
@@ -192,6 +193,20 @@ pub struct LibraryItemResponse {
     pub lifecycle: LibraryItemCardLifecycleResponse,
 }
 
+impl LibraryItemResponse {
+    fn apply_display_override(&mut self, display: DisplayOverride) {
+        if let Some(title) = display.fields.title {
+            self.title = title;
+        }
+        self.description = display.fields.description.or(self.description.take());
+        self.year = display.fields.year.or(self.year);
+        if let Some(genres) = display.fields.genres {
+            self.genres = genres;
+        }
+        self.poster_url = display.artwork_url.or(self.poster_url.take());
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LibraryItemPlaybackStateResponse {
     pub item_type: String,
@@ -249,16 +264,19 @@ pub async fn list_items(
     );
     let rows = query.fetch(&state.db_pool).await?;
 
+    let keys: Vec<(String, String)> = rows
+        .iter()
+        .map(|row| (row.get("type"), row.get("id")))
+        .collect();
+    let mut display = load_display(&state, principal.home_id, &keys).await?;
     let mut movie_ids = Vec::new();
     let mut series_ids = Vec::new();
     let mut anime_ids = Vec::new();
-    for row in &rows {
-        let id = row.get::<String, _>("id");
-        let item_type = row.get::<String, _>("type");
+    for (item_type, id) in &keys {
         match item_type.as_str() {
-            "movie" => movie_ids.push(id),
-            "anime" => anime_ids.push(id),
-            _ => series_ids.push(id),
+            "movie" => movie_ids.push(id.clone()),
+            "anime" => anime_ids.push(id.clone()),
+            _ => series_ids.push(id.clone()),
         }
     }
     let mut continuing_series_ids = series_ids.clone();
@@ -346,9 +364,7 @@ pub async fn list_items(
     .await?;
 
     let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        let id = row.get::<String, _>("id");
-        let item_type = row.get::<String, _>("type");
+    for (row, (item_type, id)) in rows.into_iter().zip(keys) {
         let lifecycle = if access.is_scoped() {
             LibraryItemCardLifecycleResponse::default()
         } else {
@@ -371,7 +387,7 @@ pub async fn list_items(
             .as_ref()
             .map(library_item_playback_progress)
             .unwrap_or(0.0);
-        items.push(LibraryItemResponse {
+        let mut item = LibraryItemResponse {
             id: id.clone(),
             title: row.get::<String, _>("title"),
             r#type: item_type.clone(),
@@ -404,7 +420,11 @@ pub async fn list_items(
             can_play,
             playback_state,
             lifecycle,
-        });
+        };
+        if let Some(overrides) = display.remove(&(item_type, id)) {
+            item.apply_display_override(overrides);
+        }
+        items.push(item);
     }
 
     Ok(Json(items))
@@ -1144,10 +1164,16 @@ pub async fn list_episodes(
     )
     .await?;
 
+    let keys: Vec<_> = episode_ids
+        .into_iter()
+        .map(|id| ("episode".to_owned(), id))
+        .collect();
+    let mut display = load_display(&state, principal.home_id, &keys).await?;
     let episodes = rows
         .into_iter()
-        .map(|row| {
-            let id = row.get::<String, _>("id");
+        .zip(keys)
+        .map(|(row, key)| {
+            let (_, id) = &key;
             let metadata_json: Option<Value> = row
                 .try_get::<String, _>("metadata_json")
                 .ok()
@@ -1173,7 +1199,7 @@ pub async fn list_episodes(
                         .map(|v| v as i32)
                 });
             let snapshot_url: Option<String> = row.try_get("snapshot_url").ok();
-            let thumbnail_url = thumbnails.get(&id).cloned().or_else(|| {
+            let thumbnail_url = thumbnails.get(id).cloned().or_else(|| {
                 if access.is_scoped() {
                     None
                 } else {
@@ -1219,13 +1245,13 @@ pub async fn list_episodes(
                 episode_acquisition_response(
                     has_file,
                     blocked_in_elixir,
-                    acquisition_projections.get(&id),
+                    acquisition_projections.get(id),
                 )
             });
-            let playback_state = playback_states.get(&id).cloned();
+            let playback_state = playback_states.get(id).cloned();
 
-            EpisodeResponse {
-                id,
+            let mut episode = EpisodeResponse {
+                id: id.clone(),
                 season_number,
                 episode_number,
                 absolute_episode_number,
@@ -1245,7 +1271,13 @@ pub async fn list_episodes(
                 },
                 playback_state,
                 acquisition,
+            };
+            if let Some(overrides) = display.remove(&key) {
+                episode.title = overrides.fields.title.or(episode.title);
+                episode.description = overrides.fields.description.or(episode.description);
+                episode.thumbnail_url = overrides.artwork_url.or(episode.thumbnail_url);
             }
+            episode
         })
         .collect();
 
@@ -1839,7 +1871,9 @@ pub async fn detail(
         resolve_library_item_lifecycle(&state, &id, media_type, &title, year, &external_ids).await?
     };
 
-    let response = LibraryDetailResponse {
+    let key = (item_type.clone(), id.clone());
+    let mut display = load_display(&state, principal.home_id, std::slice::from_ref(&key)).await?;
+    let mut response = LibraryDetailResponse {
         id,
         title,
         r#type: item_type,
@@ -1866,6 +1900,17 @@ pub async fn detail(
             .then(|| files.iter().any(|file| file.can_play == Some(true))),
         files,
     };
+    if let Some(overrides) = display.remove(&key) {
+        if let Some(title) = overrides.fields.title {
+            response.title = title;
+        }
+        response.description = overrides.fields.description.or(response.description);
+        response.year = overrides.fields.year.or(response.year);
+        if let Some(genres) = overrides.fields.genres {
+            response.genres = genres;
+        }
+        response.poster_url = overrides.artwork_url.or(response.poster_url);
+    }
 
     Ok(Json(response))
 }

@@ -400,7 +400,8 @@ pub(in crate::http::handlers) async fn curation_hydrate(
     let scope = Scope::resolve(&state.db_pool, &BrowseQuery::default(), false, access).await?;
     let watch = WatchScope::new(&principal.user_id.to_string(), access);
     cards::hydrate(
-        &state.db_pool,
+        state,
+        principal.home_id,
         &watch,
         access,
         &scope,
@@ -432,7 +433,8 @@ pub async fn items(
     )
     .await?;
     let items = cards::hydrate(
-        &state.db_pool,
+        &state,
+        principal.home_id,
         &watch,
         &access,
         &scope,

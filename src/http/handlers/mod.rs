@@ -16,6 +16,7 @@ pub mod library_curation;
 pub mod live;
 pub mod marketplace;
 pub mod media_interactions;
+pub(crate) mod metadata_overrides;
 pub mod network_protection;
 pub mod playback;
 pub mod profile;
