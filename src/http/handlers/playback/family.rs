@@ -73,6 +73,15 @@ impl Binding {
         if !access.enforces_family() {
             return Ok(None);
         }
+        Self::capture_session(state, principal).await.map(Some)
+    }
+
+    /// Relay media is bound to the originating session even on a home without
+    /// family catalog enforcement.
+    pub(super) async fn capture_session(
+        state: &AppState,
+        principal: &CurrentPrincipal,
+    ) -> ApiResult<Self> {
         let selection_revision = sqlx::query_scalar(
             "SELECT a.profile_selection_revision FROM account_sessions a
              JOIN profile_authorization_revisions r ON r.profile_id=a.active_profile_id
@@ -90,14 +99,14 @@ impl Binding {
         .await
         .map_err(storage)?
         .ok_or_else(invalid)?;
-        Ok(Some(Self {
+        Ok(Self {
             account_session_id: principal.account_session_id,
             user_id: principal.user_id,
             home_id: principal.home_id,
             profile_id: principal.profile_id,
             capability_revision: principal.capability_revision,
             selection_revision,
-        }))
+        })
     }
 
     fn matches_row(self, row: &AnyRow) -> bool {
@@ -159,11 +168,26 @@ pub(super) async fn validate(
     row: &AnyRow,
 ) -> ApiResult<(Access, Option<Binding>)> {
     let access = Access::load(state, principal).await?.for_play();
-    let Some(binding) = Binding::capture(state, principal, &access).await? else {
+    let relay_bound = row
+        .try_get::<Option<String>, _>("relay_grant_id")
+        .map_err(storage)?
+        .is_some();
+    let binding = if relay_bound {
+        Binding::capture_session(state, principal).await?
+    } else if let Some(binding) = Binding::capture(state, principal, &access).await? {
+        binding
+    } else {
         return Ok((access, None));
     };
-    if !binding.matches_row(row) {
+    if !binding.matches_row(row)
+        || (relay_bound
+            && row.try_get::<i64, _>("capability_revision").ok()
+                != Some(binding.capability_revision))
+    {
         return Err(invalid());
+    }
+    if !access.enforces_family() {
+        return Ok((access, Some(binding)));
     }
     let item_type = row
         .try_get::<&str, _>("selected_item_type")
@@ -304,7 +328,8 @@ async fn recheck_affected_sessions(
     };
     let sql = format!(
         "SELECT id, user_id, account_session_id, home_id, profile_id, capability_revision,
-                profile_selection_revision, selected_item_type, selected_item_id, media_file_id
+                profile_selection_revision, selected_item_type, selected_item_id, media_file_id,
+                relay_grant_id
          FROM playback_sessions WHERE home_id=$1 AND {column}=$2
            AND account_session_id IS NOT NULL AND state='active'"
     );

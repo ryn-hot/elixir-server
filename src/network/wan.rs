@@ -1,4 +1,7 @@
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    time::{Duration, Instant},
+};
 
 use reqwest::Client;
 use uuid::Uuid;
@@ -7,8 +10,11 @@ use crate::{
     http::handlers::control::{RegisterServerRequest, register_server},
     metrics::WAN_EVENTS,
     network::registry::ensure_server_instance,
+    remote_access::diagnostics::{CandidateSource, EndpointCandidate},
     state::AppState,
 };
+
+const NAT_PMP_REPLY_BUDGET: Duration = Duration::from_secs(2);
 
 /// Starts the server's own registration, at once and every 15 minutes, whatever
 /// `network.wan_enabled` says: the server keeps its own row fresh. Only the
@@ -51,11 +57,14 @@ pub async fn attempt_wan_registration(state: &AppState) -> anyhow::Result<()> {
     let port = state.settings.server.port;
 
     // The one place the setting decides: off, no router is asked and no public address looked up.
-    let wan_endpoint = if state.settings.network.wan_enabled {
-        outside_endpoint(port).await
+    let (wan_endpoint, automatic, discovery_complete) = if state.settings.network.wan_enabled {
+        outside_endpoints(port).await
     } else {
-        None
+        (None, Vec::new(), false)
     };
+    state
+        .remote_access
+        .replace_automatic_candidates(automatic, discovery_complete);
 
     // Choose a LAN address to advertise.
     let host = best_lan_ipv4().unwrap_or_else(|| {
@@ -103,42 +112,62 @@ pub async fn attempt_wan_registration(state: &AppState) -> anyhow::Result<()> {
 
 /// Asks the router (UPnP, then NAT-PMP) to open the port and say the outside
 /// address, falling back to a public lookup. Called only with the setting on.
-async fn outside_endpoint(port: u16) -> Option<String> {
-    // Try UPnP/NAT-PMP to open a port and learn external IP; fall back to HTTP public IP.
-    let upnp_ip = try_upnp_map(port).await.unwrap_or_else(|e| {
+async fn outside_endpoints(port: u16) -> (Option<String>, Vec<EndpointCandidate>, bool) {
+    let upnp = try_upnp_map(port).await.unwrap_or_else(|e| {
         WAN_EVENTS.with_label_values(&["upnp", "error"]).inc();
         tracing::warn!("WAN: UPnP mapping failed: {e}");
         None
     });
-    if upnp_ip.is_some() {
+    if upnp.is_some() {
         WAN_EVENTS.with_label_values(&["upnp", "ok"]).inc();
     }
 
-    let natpmp_ip = try_natpmp_map(port).await.unwrap_or_else(|e| {
+    let natpmp = try_natpmp_map(port).await.unwrap_or_else(|e| {
         WAN_EVENTS.with_label_values(&["natpmp", "error"]).inc();
         tracing::warn!("WAN: NAT-PMP mapping failed: {e}");
         None
     });
-    if natpmp_ip.is_some() {
+    if natpmp.is_some() {
         WAN_EVENTS.with_label_values(&["natpmp", "ok"]).inc();
     }
 
-    let public_ip = upnp_ip
-        .or(natpmp_ip)
-        .or(fetch_public_ip().await.unwrap_or_else(|e| {
+    // A public-IP lookup supplies a candidate for manual forwarding. It does
+    // not say that this router leased a port or that outside traffic reaches it.
+    let public_address = fetch_public_ip()
+        .await
+        .unwrap_or_else(|e| {
             WAN_EVENTS.with_label_values(&["public_ip", "error"]).inc();
             tracing::warn!("WAN: public IP fetch failed: {e}");
             None
-        }));
-
-    let wan_endpoint = public_ip.map(|ip| format!("{ip}:{port}"));
+        })
+        .map(|ip| SocketAddr::new(ip, port));
+    let wan_endpoint = upnp
+        .map(SocketAddr::V4)
+        .or(natpmp.map(SocketAddr::V4))
+        .or(public_address)
+        .map(|address| address.to_string());
     if wan_endpoint.is_none() {
         tracing::info!("WAN: no public IP discovered; registering without wan_direct_endpoint");
     }
-    wan_endpoint
+    let mut candidates = Vec::<EndpointCandidate>::new();
+    for (source, address) in [
+        (CandidateSource::Upnp, upnp.map(SocketAddr::V4)),
+        (CandidateSource::NatPmp, natpmp.map(SocketAddr::V4)),
+        (CandidateSource::PublicAddress, public_address),
+    ] {
+        if let Some(address) = address
+            && let Ok(candidate) = EndpointCandidate::new(source, &format!("http://{address}"))
+            && !candidates.iter().any(|prior| prior.url == candidate.url)
+        {
+            candidates.push(candidate);
+        }
+    }
+    // Discovery can be partial even when a router supplied a mapping. A
+    // public lookup outage leaves existing manual forwarding unassessed.
+    (wan_endpoint, candidates, public_address.is_some())
 }
 
-async fn try_upnp_map(port: u16) -> anyhow::Result<Option<String>> {
+async fn try_upnp_map(port: u16) -> anyhow::Result<Option<SocketAddrV4>> {
     tokio::task::spawn_blocking(move || {
         let Ok(gateway) = igd::search_gateway(Default::default()) else {
             return Ok(None);
@@ -163,34 +192,74 @@ async fn try_upnp_map(port: u16) -> anyhow::Result<Option<String>> {
             "elixir-media",
         )?;
         // Some gateways don't support external IP lookup.
-        Ok(gateway.get_external_ip().ok().map(|ip| ip.to_string()))
+        Ok(gateway
+            .get_external_ip()
+            .ok()
+            .map(|ip| SocketAddrV4::new(ip, port)))
     })
     .await?
 }
 
-async fn try_natpmp_map(port: u16) -> anyhow::Result<Option<String>> {
-    let handle = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
-        let mut client = natpmp::Natpmp::new()?;
+async fn try_natpmp_map(port: u16) -> anyhow::Result<Option<SocketAddrV4>> {
+    tokio::task::spawn_blocking(move || {
+        let Ok(mut client) = natpmp::Natpmp::new() else {
+            return Ok(None);
+        };
         client.send_public_address_request()?;
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let resp = client.read_response_or_retry()?;
-        let public_ip = match resp {
-            natpmp::Response::Gateway(gw) => gw.public_address().to_string(),
-            _ => return Ok(None),
+        let Some(natpmp::Response::Gateway(gateway)) = read_natpmp_reply(&mut client)? else {
+            return Ok(None);
         };
         client.send_port_mapping_request(natpmp::Protocol::TCP, port, port, 3600)?;
-        let _ = client.read_response_or_retry();
-        Ok(Some(public_ip))
-    });
+        let reply = read_natpmp_reply(&mut client)?;
+        let Some(natpmp::Response::TCP(mapping)) = reply else {
+            return Ok(None);
+        };
+        let mapped_port = natpmp_external_port(
+            port,
+            mapping.private_port(),
+            mapping.public_port(),
+            *mapping.lifetime(),
+        )?;
+        Ok(Some(SocketAddrV4::new(
+            *gateway.public_address(),
+            mapped_port,
+        )))
+    })
+    .await?
+}
 
-    match handle.await {
-        Ok(res) => Ok(res.unwrap_or(None)),
-        Err(_) => Ok(None),
+fn read_natpmp_reply(client: &mut natpmp::Natpmp) -> anyhow::Result<Option<natpmp::Response>> {
+    let deadline = Instant::now() + NAT_PMP_REPLY_BUDGET;
+    loop {
+        match client.read_response_or_retry() {
+            Ok(response) => return Ok(Some(response)),
+            Err(natpmp::Error::NATPMP_TRYAGAIN) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(natpmp::Error::NATPMP_TRYAGAIN) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
-async fn fetch_public_ip() -> anyhow::Result<Option<String>> {
-    let client = Client::new();
+fn natpmp_external_port(
+    requested: u16,
+    internal: u16,
+    external: u16,
+    lifetime: Duration,
+) -> anyhow::Result<u16> {
+    anyhow::ensure!(
+        internal == requested && external != 0 && !lifetime.is_zero(),
+        "NAT-PMP router did not acknowledge the requested TCP lease"
+    );
+    Ok(external)
+}
+
+async fn fetch_public_ip() -> anyhow::Result<Option<IpAddr>> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let endpoints = vec![
         "https://api.ipify.org",
         "https://ifconfig.me/ip",
@@ -198,22 +267,28 @@ async fn fetch_public_ip() -> anyhow::Result<Option<String>> {
     ];
 
     for url in endpoints {
-        let resp = client.get(url).send().await;
-        match resp {
-            Ok(r) => {
-                if !r.status().is_success() {
-                    continue;
-                }
-                let text = r.text().await.unwrap_or_default();
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    return Ok(Some(trimmed.to_string()));
-                }
-            }
-            Err(_) => continue,
+        let Ok(mut response) = client.get(url).send().await else {
+            continue;
+        };
+        if response.status().is_success()
+            && let Some(address) = read_public_ip(&mut response).await
+        {
+            return Ok(Some(address));
         }
     }
     Ok(None)
+}
+
+async fn read_public_ip(response: &mut reqwest::Response) -> Option<IpAddr> {
+    const MAX_REPLY_BYTES: usize = 64;
+    let mut bytes = Vec::with_capacity(MAX_REPLY_BYTES);
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_REPLY_BYTES - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    std::str::from_utf8(&bytes).ok()?.trim().parse().ok()
 }
 
 fn best_lan_ipv4() -> Option<String> {
@@ -232,4 +307,20 @@ fn best_lan_ipv4() -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nat_pmp_uses_the_router_assigned_port_only_with_a_matching_live_lease() -> anyhow::Result<()>
+    {
+        let lease = Duration::from_secs(3600);
+        assert_eq!(natpmp_external_port(44301, 44301, 44401, lease)?, 44401);
+        assert!(natpmp_external_port(44301, 44302, 44401, lease).is_err());
+        assert!(natpmp_external_port(44301, 44301, 0, lease).is_err());
+        assert!(natpmp_external_port(44301, 44301, 44401, Duration::ZERO).is_err());
+        Ok(())
+    }
 }

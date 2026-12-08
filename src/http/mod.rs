@@ -17,6 +17,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/health", get(handlers::health::healthcheck))
         .route("/metrics", get(handlers::health::metrics))
         .route("/api/v1/settings", get(handlers::settings::settings))
+        .merge(crate::remote_access::home::routes())
         .route(
             "/api/v1/marketplace/settings",
             get(handlers::marketplace::settings)

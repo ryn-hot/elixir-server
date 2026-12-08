@@ -664,6 +664,7 @@ pub async fn play(
     State(state): State<AppState>,
     headers: HeaderMap,
     user: CurrentPrincipal,
+    relay: Option<axum::Extension<crate::remote_access::origin::RelayTransport>>,
     Json(body): Json<PlayRequest>,
 ) -> ApiResult<Json<PlayResponse>> {
     let latency_timer = PLAY_LATENCY.with_label_values(&["pending"]).start_timer();
@@ -672,7 +673,11 @@ pub async fn play(
         user.require(Capability::MediaPlay)?;
     }
     family_mutation_transport(&state, &user, &headers, access.enforces_family())?;
-    let binding = Binding::capture(&state, &user, &access).await?;
+    let binding = if relay.is_some() {
+        Some(Binding::capture_session(&state, &user).await?)
+    } else {
+        Binding::capture(&state, &user, &access).await?
+    };
     let watch_owner = WatchOwner::from_access(&user, &access);
     let movie = sqlx::query("SELECT runtime_seconds FROM movies WHERE id = $1 LIMIT 1")
         .bind(&body.media_item_id)
@@ -842,15 +847,30 @@ pub async fn play(
         return Err(missing_playback_item(&access, message));
     }
 
-    let network_class = classify_playback_network(body.network_type.as_deref());
+    let network_class = if relay.is_some() {
+        NetworkClass::Wan
+    } else {
+        classify_playback_network(body.network_type.as_deref())
+    };
     let share_id = if access.is_scoped() {
         Some(user.profile_id.to_string())
     } else {
         validated_share_id(body.share_id.as_deref())?
     };
-    let request_transport = playback_request_transport(&headers);
+    let request_transport = if relay.is_some() {
+        PlaybackRequestTransport {
+            secure: true,
+            policy: "verified_relay_https".to_string(),
+        }
+    } else {
+        playback_request_transport(&headers)
+    };
     enforce_remote_transport_policy(&state.settings, network_class, &request_transport)?;
-    let profile = profile_for_network(&state.settings.playback, Some(network_class.as_str()));
+    let mut profile = profile_for_network(&state.settings.playback, Some(network_class.as_str()));
+    if let Some(relay) = &relay {
+        profile.max_bitrate_bps =
+            min_positive_i64_local(profile.max_bitrate_bps, Some(relay.max_bitrate_bps));
+    }
     let caps_json = body.client_capabilities.clone();
     let raw_caps = caps_json
         .clone()
@@ -988,12 +1008,18 @@ pub async fn play(
         network_class,
         hardware_capabilities,
     );
-    let remote_policy = resolve_remote_playback_policy(
+    let mut remote_policy = resolve_remote_playback_policy(
         &state.settings.playback,
         user.user_id,
         share_id.as_deref(),
         network_class,
     );
+    if let Some(relay) = &relay {
+        remote_policy.max_remote_bitrate_bps = min_positive_i64_local(
+            remote_policy.max_remote_bitrate_bps,
+            Some(relay.max_bitrate_bps),
+        );
+    }
     apply_remote_policy_to_effective_policy(&mut effective_policy, &remote_policy);
     let playback_host_fingerprint = ensure_playback_host_fingerprint(&state).await;
     if let Some(host_fingerprint) = playback_host_fingerprint.as_deref() {
@@ -1240,10 +1266,11 @@ pub async fn play(
                 duration_seconds, client_capabilities, transcode_state, token, token_expires_at, share_id,
                 remote_policy_json, playback_plan_json, job_state_json, selected_item_type, selected_item_id,
                 selected_series_id, selected_season_id, selected_episode_id, playback_context_json,
-                account_session_id, home_id, profile_id, capability_revision, profile_selection_revision
+                account_session_id, home_id, profile_id, capability_revision, profile_selection_revision,
+                relay_grant_id
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28
+                $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29
             )",
         )
         .bind(session_id.to_string())
@@ -1274,6 +1301,7 @@ pub async fn play(
         .bind(binding.map(|value| value.profile_id.to_string()))
         .bind(binding.map(|value| value.capability_revision))
         .bind(binding.map(|value| value.selection_revision))
+        .bind(relay.as_ref().map(|relay| relay.grant_id.to_string()))
         .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -7347,7 +7375,7 @@ async fn get_session(
     expected_mode: Option<&str>,
     require_active: bool,
 ) -> ApiResult<(AnyRow, Access, Option<Binding>)> {
-    let row = sqlx::query("SELECT id, user_id, server_id, media_file_id, mode, state, network_type, logical_position_seconds, duration_seconds, client_capabilities, transcode_state, playback_plan_json, job_state_json, token, CAST(token_expires_at AS TEXT) as token_expires_at, share_id, remote_policy_json, CAST(updated_at AS TEXT) as updated_at, selected_item_type, selected_item_id, account_session_id, home_id, profile_id, capability_revision, profile_selection_revision, (SELECT profile_type FROM profiles WHERE id=playback_sessions.profile_id) AS profile_type FROM playback_sessions WHERE id = $1 LIMIT 1")
+    let row = sqlx::query("SELECT id, user_id, server_id, media_file_id, mode, state, network_type, logical_position_seconds, duration_seconds, client_capabilities, transcode_state, playback_plan_json, job_state_json, token, CAST(token_expires_at AS TEXT) as token_expires_at, share_id, remote_policy_json, CAST(updated_at AS TEXT) as updated_at, selected_item_type, selected_item_id, account_session_id, home_id, profile_id, capability_revision, profile_selection_revision, relay_grant_id, (SELECT profile_type FROM profiles WHERE id=playback_sessions.profile_id) AS profile_type FROM playback_sessions WHERE id = $1 LIMIT 1")
         .bind(session_id)
         .fetch_optional(&state.db_pool)
         .await

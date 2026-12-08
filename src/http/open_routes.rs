@@ -42,6 +42,11 @@ pub const OPEN_ROUTES: &[OpenRoute] = &[
         reason: "the same check under the API's prefix",
     },
     OpenRoute {
+        method: "GET",
+        pattern: "/api/v1/remote-access/probe",
+        reason: "an outside observer verifies a fresh challenge for an advertised endpoint",
+    },
+    OpenRoute {
         method: "POST",
         pattern: "/api/v1/auth/login",
         reason: "signing in is how a sign-in is got",
@@ -308,6 +313,8 @@ fn family_route(method: &Method, pattern: &str) -> bool {
         Method::GET | Method::HEAD => matches!(
             pattern,
             "/api/v1/auth/session"
+                | "/api/v1/remote-access/status"
+                | "/api/v1/remote-access/devices"
                 | "/api/v1/profiles"
                 | "/api/v1/libraries"
                 | "/api/v1/libraries/:id/folder-roots"
@@ -335,6 +342,7 @@ fn family_route(method: &Method, pattern: &str) -> bool {
         Method::POST => matches!(
             pattern,
             "/api/v1/auth/logout"
+                | "/api/v1/remote-access/pair"
                 | "/api/v1/profiles/:id/select"
                 | "/api/v1/sharing/invites/accept"
                 | "/api/v1/items/:item_type/:item_id/watch-state/watched"
@@ -347,6 +355,7 @@ fn family_route(method: &Method, pattern: &str) -> bool {
                 | "/api/v1/sessions/:id/end"
         ),
         Method::PUT => pattern == "/api/v1/profile/playback-interactions",
+        Method::DELETE => pattern == "/api/v1/remote-access/devices/:id",
         _ => false,
     }
 }

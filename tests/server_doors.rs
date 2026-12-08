@@ -61,6 +61,7 @@ fn settings() -> Settings {
         marketplace: elixir_server::config::MarketplaceConfig::default(),
         live: elixir_server::live::config::LiveConfig::default(),
         network: elixir_server::config::NetworkConfig::default(),
+        remote_access: elixir_server::remote_access::RemoteAccessConfig::default(),
     }
 }
 
@@ -196,10 +197,8 @@ fn routes_in(source: &str, into: &mut BTreeMap<String, BTreeSet<String>>) {
     }
 }
 
-/// The router's routes, read from three source files, not from the built router:
-/// `src/http/mod.rs` (up to its tests), `src/live/mod.rs` and the shop's route builders in
-/// `src/http/handlers/marketplace/installation.rs`. A route written in any other file is not
-/// walked. What makes that safe is held by
+/// The router's routes, read from the main router and its explicitly merged route
+/// builders. A route written in any other file is not walked. What makes that safe is held by
 /// `doors_the_sign_in_layer_is_last_and_covers_every_router_the_walk_reads`: in `router()` only
 /// `.with_state` follows the layer, `src/http/mod.rs` merges exactly the routers read here, and
 /// `src/main.rs` adds nothing to what `router()` returns.
@@ -209,6 +208,11 @@ fn every_route() -> BTreeMap<String, BTreeSet<String>> {
     let http = &http[..http.find("#[cfg(test)]").expect("the router file has its tests last")];
     routes_in(http, &mut routes);
     routes_in(include_str!("../src/live/mod.rs"), &mut routes);
+    let remote = include_str!("../src/remote_access/home.rs");
+    let remote_start = remote.find("pub(crate) fn routes()").expect("remote access routes");
+    let remote_end = remote_start
+        + remote[remote_start..].find("\n}").expect("end of remote access routes");
+    routes_in(&remote[remote_start..remote_end], &mut routes);
     let shop = include_str!("../src/http/handlers/marketplace/installation.rs");
     let start = shop
         .find("fn installation_read_routes")
@@ -241,9 +245,10 @@ fn concrete(pattern: &str) -> String {
 const WALKED_METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 
 /// The open list exactly as the specification writes it.
-const SPEC_OPEN: [(&str, &str); 12] = [
+const SPEC_OPEN: [(&str, &str); 13] = [
     ("GET", "/health"),
     ("GET", "/api/v1/health"),
+    ("GET", "/api/v1/remote-access/probe"),
     ("POST", "/api/v1/auth/login"),
     ("POST", "/api/v1/auth/signup"),
     ("POST", "/api/v1/auth/refresh"),
@@ -413,6 +418,7 @@ fn layer_structure_faults(http_mod: &str, main_rs: &str) -> Vec<String> {
         }
     }
     let expected = [
+        "crate::remote_access::home::routes()",
         "marketplace_data_routes(&state)",
         "crate::live::router()",
         "handlers::marketplace::installation_read_routes()",
@@ -455,9 +461,15 @@ fn layer_structure_faults(http_mod: &str, main_rs: &str) -> Vec<String> {
         faults.push("src/main.rs does not take router() exactly once, as it is".to_owned());
     }
     let uses = word_uses(main_rs, "app");
-    if uses != 2 || !main_rs.contains("axum::serve(listener, app)") {
+    let main: String = main_rs.split_whitespace().collect();
+    if uses != 3
+        || !main_rs.contains("axum::serve(listener, app)")
+        || !main.contains(
+            "elixir_server::remote_access::connector::spawn(state.clone(),app.clone(),background_shutdown.clone(),)",
+        )
+    {
         faults.push(format!(
-            "src/main.rs uses `app` {uses} times, not only to serve it"
+            "src/main.rs uses `app` {uses} times outside the listener and authenticated relay"
         ));
     }
     faults

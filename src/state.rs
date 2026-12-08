@@ -56,6 +56,7 @@ pub struct AppState {
     pub orchestrator: Arc<OrchestratorService>,
     pub live: Arc<LiveService>,
     pub marketplace: crate::marketplace::service::MarketplaceService,
+    pub remote_access: Arc<crate::remote_access::RemoteAccess>,
 }
 
 impl AppState {
@@ -251,10 +252,12 @@ impl AppState {
             secrets.clone(),
             orchestrator.runtime_manager(),
         ));
+        let remote_access = Arc::new(crate::remote_access::RemoteAccess::new(&settings));
         Self {
             settings: Arc::new(settings),
             db_driver: database.driver,
             db_pool: db_pool.clone(),
+            remote_access,
             auth_service,
             secrets,
             extensions: Arc::new(extensions),

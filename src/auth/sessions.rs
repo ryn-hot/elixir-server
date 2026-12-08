@@ -347,6 +347,27 @@ impl AuthService {
         })
     }
 
+    pub(crate) async fn remote_refresh_matches(
+        &self,
+        pool: &AnyPool,
+        presented_token: &str,
+        user_id: Uuid,
+        home_id: Uuid,
+    ) -> Result<bool, AuthSessionError> {
+        validate_refresh_token_shape(presented_token)?;
+        let token_hash = self.hash_refresh_token(presented_token)?;
+        let matching: Option<String> = sqlx::query_scalar(
+            "SELECT a.id FROM refresh_tokens AS r JOIN account_sessions AS a ON a.id = r.session_id
+             WHERE r.token_hash = $1 AND a.user_id = $2 AND a.home_id = $3",
+        )
+        .bind(token_hash)
+        .bind(user_id.to_string())
+        .bind(home_id.to_string())
+        .fetch_optional(pool)
+        .await?;
+        Ok(matching.is_some())
+    }
+
     pub async fn refresh_session(
         &self,
         pool: &AnyPool,

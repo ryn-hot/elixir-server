@@ -46,6 +46,8 @@ pub struct Settings {
     #[serde(default)]
     pub marketplace: MarketplaceConfig,
     #[serde(default)]
+    pub remote_access: crate::remote_access::RemoteAccessConfig,
+    #[serde(default)]
     pub telemetry: TelemetryConfig,
 }
 
@@ -66,6 +68,7 @@ impl Default for Settings {
             media_interactions: MediaInteractionsConfig::default(),
             live: LiveConfig::default(),
             marketplace: MarketplaceConfig::default(),
+            remote_access: crate::remote_access::RemoteAccessConfig::default(),
             telemetry: TelemetryConfig::default(),
         }
     }
@@ -355,6 +358,10 @@ impl Settings {
             .live
             .validate()
             .context("invalid Live configuration")?;
+        settings
+            .remote_access
+            .validate()
+            .context("invalid remote access configuration")?;
 
         Ok(settings)
     }
@@ -365,6 +372,12 @@ impl Settings {
         self.library.local_root = normalize_path(&self.library.local_root, base_dir);
         self.library.artwork_cache_dir = normalize_path(&self.library.artwork_cache_dir, base_dir);
         self.extensions.storage_root = normalize_path(&self.extensions.storage_root, base_dir);
+        if let Some(path) = &mut self.remote_access.enrollment_token_file {
+            *path = PathBuf::from(normalize_path(
+                path.to_str().context("remote access enrollment token path")?,
+                base_dir,
+            ));
+        }
         self.extensions.bundled_dir = normalize_path(&self.extensions.bundled_dir, base_dir);
         self.playback.performance_envelope_artifacts = self
             .playback

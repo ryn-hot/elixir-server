@@ -24,6 +24,7 @@ pub mod metrics;
 pub mod network;
 pub mod orchestrator;
 pub mod playback;
+pub mod remote_access;
 pub mod runtime;
 pub mod secrets;
 pub mod state;

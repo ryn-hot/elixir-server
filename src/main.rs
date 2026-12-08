@@ -281,6 +281,11 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Elixir server listening on http://{}", addr);
 
     let background_shutdown = CancellationToken::new();
+    let remote_connector = elixir_server::remote_access::connector::spawn(
+        state.clone(),
+        app.clone(),
+        background_shutdown.clone(),
+    );
     // Marketplace stacks run their own setup once installed (no "Finish setup").
     let _stack_setup_runner = elixir_server::http::handlers::extensions::spawn_stack_setup_runner(
         state.clone(),
@@ -328,6 +333,9 @@ async fn main() -> anyhow::Result<()> {
         .await;
     state.marketplace.request_stop();
     background_shutdown.cancel();
+    if let Err(error) = remote_connector.await {
+        tracing::warn!(%error, "remote access connector task ended");
+    }
     if let Some(mut startup) = marketplace_startup {
         // Recovery can be joining its 75-second cleanup receipt. Preserve that
         // join instead of aborting it and losing confirmation during shutdown.

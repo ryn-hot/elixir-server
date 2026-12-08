@@ -94,6 +94,7 @@ fn test_settings_with_db(_root: &Path) -> Settings {
         marketplace: elixir_server::config::MarketplaceConfig::default(),
         live: elixir_server::live::config::LiveConfig::default(),
         network: elixir_server::config::NetworkConfig::default(),
+        remote_access: elixir_server::remote_access::RemoteAccessConfig::default(),
     }
 }
 

@@ -147,6 +147,8 @@ pub struct SessionResponse {
     pub family_access: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub family_access_onboarding: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_access: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -549,6 +551,7 @@ async fn session_response(state: &AppState, principal: CurrentPrincipal) -> ApiR
         family_access: family_access.then_some(true),
         family_access_onboarding: family_access
             .then_some(state.settings.auth.family_access_enabled),
+        remote_access: state.remote_access.enabled().then_some(true),
     }))
 }
 
@@ -953,7 +956,7 @@ fn guardian_verification_required() -> ApiError {
     )
 }
 
-pub(super) async fn verify_account_proof(
+pub(crate) async fn verify_account_proof(
     state: &AppState,
     user_id: Uuid,
     password: Option<String>,
