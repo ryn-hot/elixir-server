@@ -46,6 +46,11 @@ pub struct AppState {
     pub artwork: Arc<ArtworkService>,
     pub(crate) library_scans: crate::library::folder_scans::LibraryScanCoordinator,
     pub transcodes: Arc<PlaybackJobManager>,
+    pub(crate) playback_conveniences: Arc<crate::playback::conveniences::Coordinator>,
+    pub(crate) playback_subtitle_search:
+        Arc<crate::http::handlers::playback::conveniences::search::SearchState>,
+    pub(crate) playback_subtitle_timing:
+        Arc<crate::http::handlers::playback::conveniences::timing::TimingState>,
     pub anime_inference: Arc<AnimeInferenceService>,
     pub host_hardware_inventory: Arc<SharedHostHardwareInventory>,
     pub hardware_capabilities: Arc<RwLock<Option<HardwareCapabilities>>>,
@@ -268,6 +273,9 @@ impl AppState {
             artwork: Arc::new(artwork),
             library_scans: Default::default(),
             transcodes: playback_jobs,
+            playback_conveniences: Default::default(),
+            playback_subtitle_search: Default::default(),
+            playback_subtitle_timing: Default::default(),
             anime_inference,
             host_hardware_inventory,
             hardware_capabilities,

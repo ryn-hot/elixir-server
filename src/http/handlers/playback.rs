@@ -14,7 +14,7 @@ use axum::{
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{Row, any::AnyRow};
 use uuid::Uuid;
 
@@ -44,8 +44,9 @@ use crate::{
     },
     network::registry::ensure_server_instance,
     playback::{
-        ArtifactKind, HLS_SEGMENT_SECONDS, PlaybackArtifact, PlaybackJobPlan, SubtitleInfo,
-        TranscodeParams,
+        ArtifactKind, EXTERNAL_TEXT_SUBTITLE_PLAN_KEY, HLS_SEGMENT_SECONDS, PlaybackArtifact,
+        PlaybackJobPlan, SubtitleInfo, TranscodeParams,
+        jobs::{BitmapPreparation, PreparedBitmap, has_preparable_bitmap},
         decision::{PlaybackSelection, SubtitleSelectionMode, plan_playback},
         hardware::{
             HardwareCapabilities, HardwareDetectionConfig, HardwarePreference,
@@ -54,7 +55,7 @@ use crate::{
             hardware_provider_candidates, host_hardware_fingerprint,
             load_current_hardware_readiness_records,
         },
-        jobs::playback_temp_root,
+        jobs::{REPLACEMENT_SESSION_PLAN_KEY, playback_temp_root},
         performance::{
             PlaybackAdaptiveReadinessSummary, PlaybackHdrToneMappingReadinessSummary,
             PlaybackReadinessProbeReport, collect_playback_host_identity,
@@ -92,8 +93,10 @@ use tokio::{
 };
 use tracing::{info, warn};
 
+pub(crate) mod conveniences;
 #[path = "playback/family.rs"]
 mod family_scope;
+use conveniences::switching::SubtitleReplacement;
 pub use family_scope::run_family_playback_revocations;
 use family_scope::{Binding, WatchOwner};
 #[cfg(test)]
@@ -134,6 +137,7 @@ pub struct PlayResponse {
     pub duration_seconds: Option<i32>,
     pub logical_start_seconds: i32,
     pub server_seek_required: bool,
+    pub bitmap_seek_preparation: bool,
     pub adaptive: bool,
     pub decision_reason: String,
     pub decision_reasons: Vec<String>,
@@ -148,6 +152,12 @@ pub struct PlayResponse {
     pub remote_policy: RemotePlaybackPolicySnapshot,
     pub state: String,
     pub logical_position_seconds: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces_session_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
     pub playback_state: Option<PlaybackStateContract>,
     pub segments: Vec<MediaSegmentContract>,
     pub up_next: Option<Value>,
@@ -667,13 +677,24 @@ pub async fn play(
     relay: Option<axum::Extension<crate::remote_access::origin::RelayTransport>>,
     Json(body): Json<PlayRequest>,
 ) -> ApiResult<Json<PlayResponse>> {
+    play_inner(state, headers, user, relay, body, None).await
+}
+
+async fn play_inner(
+    state: AppState,
+    headers: HeaderMap,
+    user: CurrentPrincipal,
+    relay: Option<axum::Extension<crate::remote_access::origin::RelayTransport>>,
+    body: PlayRequest,
+    replacement: Option<SubtitleReplacement>,
+) -> ApiResult<Json<PlayResponse>> {
     let latency_timer = PLAY_LATENCY.with_label_values(&["pending"]).start_timer();
     let access = Access::load(&state, &user).await?.for_play();
     if access.enforces_family() {
         user.require(Capability::MediaPlay)?;
     }
     family_mutation_transport(&state, &user, &headers, access.enforces_family())?;
-    let binding = if relay.is_some() {
+    let binding = if relay.is_some() || state.settings.playback.conveniences.enabled() {
         Some(Binding::capture_session(&state, &user).await?)
     } else {
         Binding::capture(&state, &user, &access).await?
@@ -777,7 +798,9 @@ pub async fn play(
                 .as_ref()
                 .map(|choice| choice.reason.clone())
         });
-    let preferred_file_id = if scoped_episode_id.is_some() {
+    let preferred_file_id = if let Some(replacement) = &replacement {
+        Some(replacement.file_id.as_str())
+    } else if scoped_episode_id.is_some() {
         None
     } else {
         requested_file_id
@@ -867,6 +890,10 @@ pub async fn play(
     };
     enforce_remote_transport_policy(&state.settings, network_class, &request_transport)?;
     let mut profile = profile_for_network(&state.settings.playback, Some(network_class.as_str()));
+    if let Some(replacement) = &replacement {
+        profile.max_bitrate_bps =
+            min_positive_i64_local(profile.max_bitrate_bps, replacement.prior_bitrate_cap);
+    }
     if let Some(relay) = &relay {
         profile.max_bitrate_bps =
             min_positive_i64_local(profile.max_bitrate_bps, Some(relay.max_bitrate_bps));
@@ -964,6 +991,16 @@ pub async fn play(
                 }
             })?;
     attach_external_subtitles(&state, &selected.id, &mut media_capabilities).await?;
+    let subtitle_stream_index = if let Some(replacement) = &replacement {
+        replacement
+            .check_media(&selected.id, Path::new(&selected.path))
+            .await?;
+        replacement
+            .resolve_track(&state, &user, &selected.path, &mut media_capabilities)
+            .await?
+    } else {
+        body.subtitle_stream_index
+    };
     if !playback_plan_contract_allowed(&state.settings) {
         record_playback_error_labels(
             "blocked",
@@ -1020,6 +1057,12 @@ pub async fn play(
             Some(relay.max_bitrate_bps),
         );
     }
+    if let Some(replacement) = &replacement {
+        remote_policy.max_remote_bitrate_bps = min_positive_i64_local(
+            remote_policy.max_remote_bitrate_bps,
+            replacement.prior_remote_bitrate_cap,
+        );
+    }
     apply_remote_policy_to_effective_policy(&mut effective_policy, &remote_policy);
     let playback_host_fingerprint = ensure_playback_host_fingerprint(&state).await;
     if let Some(host_fingerprint) = playback_host_fingerprint.as_deref() {
@@ -1029,9 +1072,15 @@ pub async fn play(
                 .map_err(|err| ApiError::internal(err.to_string()))?;
         record_playback_performance_envelopes(&effective_policy.performance_envelopes);
     }
-    effective_policy.active_video_transcodes = active_video_transcode_count(&state).await?;
+    let replaces = replacement.as_ref().map(|value| value.previous);
+    effective_policy.active_video_transcodes = active_video_transcode_count(&state, replaces).await?;
     let start_position_seconds =
         validated_start_position_seconds(body.start_position_seconds.or(persisted_resume_seconds))?;
+    let logical_start_seconds = if replacement.is_some() {
+        body.start_position_seconds.unwrap_or_default()
+    } else {
+        f64::from(start_position_seconds.unwrap_or(0))
+    };
     let subtitle_mode = body
         .subtitle_mode
         .as_deref()
@@ -1044,20 +1093,30 @@ pub async fn play(
         .preferred_subtitle_title
         .clone()
         .or_else(|| caps.preferred_subtitle_title.clone());
-    let mut playback_plan = plan_playback(
-        &selected.id,
-        &media_capabilities,
-        PlaybackSelection {
-            audio_stream_index: body.audio_stream_index,
-            subtitle_stream_index: body.subtitle_stream_index,
-            subtitle_mode: subtitle_selection_mode(subtitle_mode),
-            preferred_subtitle_language,
-            preferred_subtitle_title,
-            start_position_seconds,
-        },
-        &client_profile,
-        &effective_policy,
-    );
+    let selection = PlaybackSelection {
+        audio_stream_index: body.audio_stream_index,
+        subtitle_stream_index,
+        subtitle_mode: subtitle_selection_mode(subtitle_mode),
+        preferred_subtitle_language,
+        preferred_subtitle_title,
+        start_position_seconds,
+    };
+    let mut playback_plan = if let Some(replacement) = &replacement {
+        replacement.plan(
+            &media_capabilities,
+            selection,
+            &client_profile,
+            &effective_policy,
+        )
+    } else {
+        plan_playback(
+            &selected.id,
+            &media_capabilities,
+            selection,
+            &client_profile,
+            &effective_policy,
+        )
+    };
     if let Some(host_fingerprint) = playback_host_fingerprint.as_deref() {
         state
             .playback_performance_probes
@@ -1097,6 +1156,20 @@ pub async fn play(
             details,
         ));
     }
+    if replacement.is_some()
+        && (playback_plan.selected_subtitle_track != subtitle_stream_index
+            || (subtitle_stream_index.is_some()
+                && matches!(
+                    playback_plan.subtitle_action,
+                    StreamAction::Disabled | StreamAction::Drop
+                )))
+    {
+        return Err(ApiError::conflict_code(
+            "subtitle_switch_unsupported",
+            "This subtitle cannot be rendered with the current playback settings.",
+            json!({}),
+        ));
+    }
     if let Some(error) = playback_rollout_error(
         &state.settings.playback,
         &playback_plan,
@@ -1111,6 +1184,7 @@ pub async fn play(
         &playback_plan,
         client_kind_label(&client_profile.client_kind),
         network_class.as_str(),
+        replaces,
     )
     .await?
     {
@@ -1122,11 +1196,27 @@ pub async fn play(
         &playback_plan,
         client_kind_label(&client_profile.client_kind),
         network_class.as_str(),
+        replaces,
     )
     .await?
     {
         return Err(error);
     }
+    let prepared_bitmap = if replacement
+        .as_ref()
+        .is_some_and(|request| request.prepare_bitmap)
+    {
+        prepare_bitmap_for_playback(
+            &state,
+            &selected.path,
+            &selected.id,
+            logical_start_seconds as f32,
+            Some(&playback_plan),
+        )
+        .await?
+    } else {
+        None
+    };
     if playback_plan.mode.is_hls_producing() {
         let hardware_label = hardware_metric_label(&playback_plan.hardware_acceleration);
         TRANSCODE_STARTS
@@ -1197,13 +1287,18 @@ pub async fn play(
             session_id, session_token
         )
     };
-    let subtitle_url = direct_play_sidecar_subtitle_url(
-        &playback_plan,
-        &media_capabilities,
-        &selected.id,
-        &session_id.to_string(),
-        &session_token,
-    );
+    let subtitle_url = match (&replacement, playback_plan.mode) {
+        (Some(value), PlaybackMode::DirectPlay) if value.managed_asset().is_some() => value
+            .managed_asset()
+            .map(|asset| format!("/api/v1/sessions/{session_id}/subtitle-files/{asset}")),
+        _ => direct_play_sidecar_subtitle_url(
+            &playback_plan,
+            &media_capabilities,
+            &selected.id,
+            &session_id.to_string(),
+            &session_token,
+        ),
+    };
 
     let resolved_duration = resolve_duration_seconds(
         &state,
@@ -1219,7 +1314,7 @@ pub async fn play(
         .map(|context| playback_context_json(context, &body.media_item_id, &selected.id));
     let transcode_state = if playback_plan.mode.is_hls_producing() {
         Some(serde_json::json!({
-            "seek_seconds": start_position_seconds.unwrap_or(0) as f32,
+            "seek_seconds": logical_start_seconds as f32,
             "mode": playback_plan.mode.as_str(),
             "delivery": playback_plan.delivery.as_str(),
         }))
@@ -1229,6 +1324,52 @@ pub async fn play(
     let mut playback_plan_json =
         serde_json::to_value(&playback_plan).map_err(|e| ApiError::internal(e.to_string()))?;
     if let Some(plan) = playback_plan_json.as_object_mut() {
+        if let Some(replacement) = &replacement {
+            plan.insert(
+                "selected_subtitle_id".to_owned(),
+                Value::String(replacement.selected_id()),
+            );
+            plan.insert(
+                REPLACEMENT_SESSION_PLAN_KEY.to_owned(),
+                Value::String(replacement.previous.to_string()),
+            );
+        }
+        if playback_plan.subtitle_action == StreamAction::ConvertTextToWebvtt
+            && let Some(track) = media_capabilities
+                .subtitle_streams
+                .iter()
+                .find(|track| track.index == playback_plan.selected_subtitle_track)
+            && let Some(path) = &track.external_path
+        {
+            let path = if replacement
+                .as_ref()
+                .and_then(SubtitleReplacement::managed_asset)
+                .is_some()
+            {
+                fs::canonicalize(path)
+                    .await
+                    .map_err(|_| ApiError::not_found("subtitle track is unavailable"))?
+            } else {
+                canonical_sidecar_subtitle_path(&selected.path, path)
+                    .await
+                    .map_err(|_| ApiError::not_found("subtitle track is unavailable"))?
+            };
+            let path = path
+                .to_str()
+                .ok_or_else(|| ApiError::not_found("subtitle track is unavailable"))?;
+            plan.insert(
+                EXTERNAL_TEXT_SUBTITLE_PLAN_KEY.to_owned(),
+                json!({
+                    "stream_index": 0,
+                    "external_path": path,
+                    "language": track.language,
+                    "title": track.title,
+                    "is_default": track.is_default,
+                    "is_forced": track.is_forced,
+                    "is_hearing_impaired": track.is_hearing_impaired,
+                }),
+            );
+        }
         plan.insert(
             "remote_access".to_string(),
             serde_json::to_value(&remote_access).map_err(|e| ApiError::internal(e.to_string()))?,
@@ -1260,6 +1401,9 @@ pub async fn play(
         if let Some(binding) = binding {
             binding.lock(&mut tx).await?;
         }
+        if let Some(replacement) = &replacement {
+            replacement.lock_previous(&mut tx, &user).await?;
+        }
         sqlx::query::<sqlx::Any>(
             "INSERT INTO playback_sessions (
                 id, user_id, server_id, media_file_id, mode, state, network_type, logical_position_seconds,
@@ -1267,10 +1411,10 @@ pub async fn play(
                 remote_policy_json, playback_plan_json, job_state_json, selected_item_type, selected_item_id,
                 selected_series_id, selected_season_id, selected_episode_id, playback_context_json,
                 account_session_id, home_id, profile_id, capability_revision, profile_selection_revision,
-                relay_grant_id
+                relay_grant_id, replacement_session_id
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29
+                $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30
             )",
         )
         .bind(session_id.to_string())
@@ -1280,7 +1424,7 @@ pub async fn play(
         .bind(playback_plan.mode.as_str())
         .bind("active")
         .bind(Some(network_class.as_str().to_string()))
-        .bind(start_position_seconds.unwrap_or(0) as f32)
+        .bind(logical_start_seconds as f32)
         .bind(resolved_duration)
         .bind(caps_json.as_ref().map(|v| v.to_string()))
         .bind(transcode_state.as_ref().map(|s| s.to_string()))
@@ -1302,6 +1446,7 @@ pub async fn play(
         .bind(binding.map(|value| value.capability_revision))
         .bind(binding.map(|value| value.selection_revision))
         .bind(relay.as_ref().map(|relay| relay.grant_id.to_string()))
+        .bind(replacement.as_ref().map(|value| value.previous.to_string()))
         .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -1312,7 +1457,52 @@ pub async fn play(
         return Err(error);
     }
 
-    let playback_state = if let Some(context) = playback_context.as_ref() {
+    let mut pending = replacement.as_ref().map(|_| PendingSubtitleReplacement {
+        state: state.clone(),
+        id: session_id,
+        accepted: false,
+    });
+    if let Some(replacement) = &replacement {
+        if playback_plan.mode.is_hls_producing() {
+            let params = TranscodeParams {
+                seek_seconds: logical_start_seconds as f32,
+                mode: playback_plan.mode,
+                delivery: playback_plan.delivery,
+            };
+            let mut job = PlaybackJobPlan::new(
+                session_id,
+                selected.id.clone(),
+                selected.path.clone(),
+                params,
+                Some(playback_plan_json.clone()),
+            );
+            if let Some(track) = prepared_bitmap {
+                job.use_prepared_bitmap(track);
+            }
+            let handle = state
+                .transcodes
+                .start(job, logical_start_seconds as f32)
+                .await
+                .map_err(|error| playback_job_start_error(error.to_string()))?;
+            if playback_plan.subtitle_action == StreamAction::ConvertTextToWebvtt
+                && handle.subtitles.is_empty()
+            {
+                return Err(ApiError::conflict_code(
+                    "subtitle_switch_unsupported",
+                    "The selected subtitle could not be prepared.",
+                    json!({}),
+                ));
+            }
+        } else {
+            File::open(&selected.path)
+                .await
+                .map_err(|_| ApiError::not_found("media source is not readable"))?;
+        }
+        replacement.check_previous(&state, &user).await?;
+    }
+    let playback_state = if replacement.is_none()
+        && let Some(context) = playback_context.as_ref()
+    {
         Some(
             apply_playback_progress_update(
                 &state,
@@ -1358,6 +1548,7 @@ pub async fn play(
     latency_timer.stop_and_record();
 
     let response = PlayResponse {
+        bitmap_seek_preparation: has_preparable_bitmap(&playback_plan),
         session_id: session_id.to_string(),
         mode: playback_plan.mode.as_str(),
         delivery: playback_plan.delivery.as_str(),
@@ -1369,7 +1560,7 @@ pub async fn play(
         adaptive: playback_plan.adaptive,
         decision_reason,
         decision_reasons: playback_plan.reasons.clone(),
-        playback_plan: playback_plan_json,
+        playback_plan: public_playback_plan(playback_plan_json),
         media_file_id: selected.id.clone(),
         selected_episode_id: scoped_episode_id.or_else(|| {
             playback_context
@@ -1383,14 +1574,73 @@ pub async fn play(
         remote_access,
         remote_policy,
         state: "active".to_string(),
-        logical_position_seconds: start_position_seconds.unwrap_or(0) as f32,
+        logical_position_seconds: logical_start_seconds as f32,
+        replaces_session_id: replacement.as_ref().map(|value| value.previous),
+        selected_id: replacement.as_ref().map(SubtitleReplacement::selected_id),
+        paused: replacement.as_ref().map(|value| value.paused),
         playback_state,
         segments,
         up_next,
         playback_preferences,
     };
 
+    if let Some(pending) = &mut pending {
+        pending.accepted = true;
+    }
+
     Ok(Json(response))
+}
+
+struct PendingSubtitleReplacement {
+    state: AppState,
+    id: Uuid,
+    accepted: bool,
+}
+
+impl Drop for PendingSubtitleReplacement {
+    fn drop(&mut self) {
+        if self.accepted {
+            return;
+        }
+        let state = self.state.clone();
+        let id = self.id;
+        tokio::spawn(async move {
+            state.transcodes.stop_and_remove(id).await;
+            if let Err(error) = sqlx::query(
+                "UPDATE playback_sessions SET state='ended', updated_at=CURRENT_TIMESTAMP
+                 WHERE id=$1 AND replacement_session_id IS NOT NULL AND state='active'",
+            )
+            .bind(id.to_string())
+            .execute(&state.db_pool)
+            .await
+            {
+                tracing::warn!(%error, "failed to discard subtitle replacement");
+            }
+        });
+    }
+}
+
+fn public_playback_plan(mut plan: Value) -> Value {
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                fields.remove(EXTERNAL_TEXT_SUBTITLE_PLAN_KEY);
+                fields.remove(REPLACEMENT_SESSION_PLAN_KEY);
+                fields.remove("external_path");
+                for value in fields.values_mut() {
+                    strip(value);
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    strip(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    strip(&mut plan);
+    plan
 }
 
 fn missing_playback_item(access: &Access, detail: &str) -> ApiError {
@@ -4524,8 +4774,9 @@ async fn enforce_playback_capacity_before_start(
     playback_plan: &PlaybackPlan,
     client_kind: &str,
     network_kind: &str,
+    replaces: Option<Uuid>,
 ) -> ApiResult<Option<ApiError>> {
-    let snapshot = playback_capacity_snapshot(state, user).await?;
+    let snapshot = playback_capacity_snapshot(state, user, replaces).await?;
     record_playback_capacity_levels(&snapshot);
     let Some(violation) =
         playback_capacity_violation(&state.settings.playback, playback_plan, &snapshot)
@@ -4566,6 +4817,7 @@ async fn enforce_remote_policy_session_limit(
     playback_plan: &PlaybackPlan,
     client_kind: &str,
     network_kind: &str,
+    replaces: Option<Uuid>,
 ) -> ApiResult<Option<ApiError>> {
     let Some(limit) = remote_policy.max_sessions.filter(|value| *value > 0) else {
         return Ok(None);
@@ -4575,10 +4827,11 @@ async fn enforce_remote_policy_session_limit(
     }
 
     let (resource, observed) = if let Some(share_id) = remote_policy.share_id.as_deref() {
-        let count = active_share_playback_session_count(state, share_id).await?;
+        let count = active_share_playback_session_count(state, share_id, replaces).await?;
         ("remote_share_sessions", count)
     } else {
-        let count = active_user_playback_session_count(state, &remote_policy.user_id).await?;
+        let count =
+            active_user_playback_session_count(state, &remote_policy.user_id, replaces).await?;
         ("remote_user_sessions", count)
     };
 
@@ -4627,13 +4880,20 @@ async fn enforce_remote_policy_session_limit(
     )))
 }
 
-async fn active_user_playback_session_count(state: &AppState, user_id: &str) -> ApiResult<u64> {
+async fn active_user_playback_session_count(
+    state: &AppState,
+    user_id: &str,
+    replaces: Option<Uuid>,
+) -> ApiResult<u64> {
     let count: Option<String> = sqlx::query_scalar::<sqlx::Any, String>(
-        "SELECT CAST(COUNT(*) AS TEXT)
-         FROM playback_sessions
-         WHERE state = 'active' AND user_id = $1",
+        "SELECT CAST(COUNT(DISTINCT COALESCE(prior.id, active_session.id)) AS TEXT)
+         FROM playback_sessions active_session
+         LEFT JOIN playback_sessions prior ON prior.id=active_session.replacement_session_id AND prior.state='active'
+         WHERE active_session.state='active' AND active_session.user_id=$1
+           AND active_session.id<>COALESCE(CAST($2 AS TEXT),'')",
     )
     .bind(user_id)
+    .bind(replaces.map(|id| id.to_string()))
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -4643,13 +4903,20 @@ async fn active_user_playback_session_count(state: &AppState, user_id: &str) -> 
         .unwrap_or(0))
 }
 
-async fn active_share_playback_session_count(state: &AppState, share_id: &str) -> ApiResult<u64> {
+async fn active_share_playback_session_count(
+    state: &AppState,
+    share_id: &str,
+    replaces: Option<Uuid>,
+) -> ApiResult<u64> {
     let count: Option<String> = sqlx::query_scalar::<sqlx::Any, String>(
-        "SELECT CAST(COUNT(*) AS TEXT)
-         FROM playback_sessions
-         WHERE state = 'active' AND share_id = $1",
+        "SELECT CAST(COUNT(DISTINCT COALESCE(prior.id, active_session.id)) AS TEXT)
+         FROM playback_sessions active_session
+         LEFT JOIN playback_sessions prior ON prior.id=active_session.replacement_session_id AND prior.state='active'
+         WHERE active_session.state='active' AND active_session.share_id=$1
+           AND active_session.id<>COALESCE(CAST($2 AS TEXT),'')",
     )
     .bind(share_id)
+    .bind(replaces.map(|id| id.to_string()))
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -4662,27 +4929,40 @@ async fn active_share_playback_session_count(state: &AppState, share_id: &str) -
 async fn playback_capacity_snapshot(
     state: &AppState,
     user: &CurrentPrincipal,
+    replaces: Option<Uuid>,
 ) -> ApiResult<PlaybackCapacitySnapshot> {
     let user_id = user.user_id.to_string();
+    let replaces = replaces.map(|id| id.to_string());
     let rows = sqlx::query::<sqlx::Any>(
-        "SELECT user_id, mode, playback_plan_json FROM playback_sessions WHERE state = 'active'",
+        "SELECT active_session.id, active_session.user_id, active_session.mode, active_session.playback_plan_json,
+                COALESCE(prior.id, active_session.id) AS logical_session
+         FROM playback_sessions active_session
+         LEFT JOIN playback_sessions prior ON prior.id=active_session.replacement_session_id AND prior.state='active'
+         WHERE active_session.state='active'",
     )
     .fetch_all(&state.db_pool)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
 
-    let mut active_sessions = 0_u64;
-    let mut active_user_sessions = 0_u64;
+    let mut logical_sessions = BTreeSet::new();
+    let mut logical_user_sessions = BTreeSet::new();
     let mut active_direct_streams = 0_u64;
     let mut active_hls_jobs = 0_u64;
     let mut active_video_transcode_weight = 0_u64;
     let mut active_hardware_transcodes = 0_u64;
 
     for row in rows {
-        active_sessions += 1;
-        if row.try_get::<String, _>("user_id").ok().as_deref() == Some(user_id.as_str()) {
-            active_user_sessions += 1;
+        let id: String = row.get("id");
+        // The exact predecessor lends its reservation only to this authenticated replacement.
+        // Normal starts still see the resources occupied by every active delivery.
+        if replaces.as_ref() == Some(&id) {
+            continue;
         }
+        let logical: String = row.get("logical_session");
+        if row.try_get::<String, _>("user_id").ok().as_deref() == Some(user_id.as_str()) {
+            logical_user_sessions.insert(logical.clone());
+        }
+        logical_sessions.insert(logical);
         let mode = row.try_get::<String, _>("mode").unwrap_or_default();
         match mode.as_str() {
             "direct_stream" => {
@@ -4722,8 +5002,8 @@ async fn playback_capacity_snapshot(
         .unwrap_or(0);
 
     Ok(PlaybackCapacitySnapshot {
-        active_sessions,
-        active_user_sessions,
+        active_sessions: logical_sessions.len() as u64,
+        active_user_sessions: logical_user_sessions.len() as u64,
         active_direct_streams,
         active_hls_jobs,
         active_video_transcode_weight,
@@ -5462,7 +5742,7 @@ async fn playback_diagnostics_bundle_from_row(
             &media_file_id,
         )
         .await?,
-        playback_plan,
+        playback_plan: playback_plan.map(public_playback_plan),
         plan_summary,
         job_snapshot,
         error_taxonomy,
@@ -6108,12 +6388,14 @@ fn rung_from_ladder(ladder: &Value, rung_id: &str) -> Option<Value> {
         .cloned()
 }
 
-async fn active_video_transcode_count(state: &AppState) -> ApiResult<u32> {
+async fn active_video_transcode_count(state: &AppState, replaces: Option<Uuid>) -> ApiResult<u32> {
     let count_text: Option<String> = sqlx::query_scalar::<sqlx::Any, String>(
         "SELECT CAST(COALESCE(SUM(CASE WHEN mode = 'adaptive_transcode' THEN 2 ELSE 1 END), 0) AS TEXT) FROM playback_sessions
          WHERE state = 'active'
-           AND mode IN ('video_transcode', 'adaptive_transcode', 'transcode')",
+           AND mode IN ('video_transcode', 'adaptive_transcode', 'transcode')
+           AND id<>COALESCE(CAST($1 AS TEXT),'')",
     )
+    .bind(replaces.map(|id| id.to_string()))
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -7132,7 +7414,10 @@ pub async fn serve_segment(
             state,
             &user,
             id,
-            Body::from_stream(tokio_util::io::ReaderStream::with_capacity(source, 64 * 1024)),
+            Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+                source,
+                64 * 1024,
+            )),
         );
         SEGMENT_SERVED.with_label_values(&["ok"]).inc();
         PLAYBACK_SEGMENT_LATENCY.with_label_values(&["ok", artifact_kind])
@@ -7141,8 +7426,14 @@ pub async fn serve_segment(
             StatusCode::OK,
             [
                 (CONTENT_TYPE, HeaderValue::from_static(content_type)),
-                (axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
-                (axum::http::header::CONTENT_LENGTH, HeaderValue::from(length)),
+                (
+                    axum::http::header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                ),
+                (
+                    axum::http::header::CONTENT_LENGTH,
+                    HeaderValue::from(length),
+                ),
             ],
             body,
         ).into_response());
@@ -7174,6 +7465,10 @@ pub async fn serve_segment(
 #[derive(Debug, Deserialize)]
 pub struct SeekRequest {
     pub position_seconds: f32,
+    #[serde(default)]
+    pub prepare_bitmap: bool,
+    #[serde(default)]
+    pub prepare_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -7375,7 +7670,7 @@ async fn get_session(
     expected_mode: Option<&str>,
     require_active: bool,
 ) -> ApiResult<(AnyRow, Access, Option<Binding>)> {
-    let row = sqlx::query("SELECT id, user_id, server_id, media_file_id, mode, state, network_type, logical_position_seconds, duration_seconds, client_capabilities, transcode_state, playback_plan_json, job_state_json, token, CAST(token_expires_at AS TEXT) as token_expires_at, share_id, remote_policy_json, CAST(updated_at AS TEXT) as updated_at, selected_item_type, selected_item_id, account_session_id, home_id, profile_id, capability_revision, profile_selection_revision, relay_grant_id, (SELECT profile_type FROM profiles WHERE id=playback_sessions.profile_id) AS profile_type FROM playback_sessions WHERE id = $1 LIMIT 1")
+    let row = sqlx::query("SELECT id, user_id, server_id, media_file_id, mode, state, network_type, logical_position_seconds, duration_seconds, client_capabilities, transcode_state, playback_plan_json, job_state_json, token, CAST(token_expires_at AS TEXT) as token_expires_at, share_id, remote_policy_json, CAST(updated_at AS TEXT) as updated_at, selected_item_type, selected_item_id, selected_series_id, selected_episode_id, account_session_id, home_id, profile_id, capability_revision, profile_selection_revision, relay_grant_id, (SELECT profile_type FROM profiles WHERE id=playback_sessions.profile_id) AS profile_type FROM playback_sessions WHERE id = $1 LIMIT 1")
         .bind(session_id)
         .fetch_optional(&state.db_pool)
         .await
@@ -7910,11 +8205,7 @@ fn require_hls_attr(attrs: &[(String, String)], key: &str, expected: &str) -> Re
     }
 }
 
-fn rewrite_hls_uri_attributes(
-    line: &str,
-    session_token: &str,
-    cache_bust: Option<&str>,
-) -> String {
+fn rewrite_hls_uri_attributes(line: &str, session_token: &str, cache_bust: Option<&str>) -> String {
     let mut rest = line;
     let mut rewritten = String::with_capacity(line.len());
 
@@ -7928,7 +8219,11 @@ fn rewrite_hls_uri_attributes(
         };
         let uri = &value_and_tail[..end_quote];
         if should_rewrite_playlist_uri(uri) {
-            rewritten.push_str(&append_playback_query_params(uri, session_token, cache_bust));
+            rewritten.push_str(&append_playback_query_params(
+                uri,
+                session_token,
+                cache_bust,
+            ));
         } else {
             rewritten.push_str(uri);
         }
@@ -8135,7 +8430,11 @@ fn append_query_param(url: &str, key: &str, value: &str) -> String {
     format!("{url}{separator}{key}={value}")
 }
 
-fn append_playback_query_params(url: &str, session_token: &str, cache_bust: Option<&str>) -> String {
+fn append_playback_query_params(
+    url: &str,
+    session_token: &str,
+    cache_bust: Option<&str>,
+) -> String {
     let sanitized = strip_sensitive_playback_query_params(url);
     let mut rewritten = append_query_param(&sanitized, "session", session_token);
     if let Some(ts) = cache_bust {
@@ -8533,7 +8832,7 @@ pub async fn session_detail(
         stream_token_expires_at: session.try_get("token_expires_at").ok(),
         remote_access,
         remote_policy,
-        playback_plan,
+        playback_plan: playback_plan.map(public_playback_plan),
         plan_summary,
         job_snapshot: if access.is_scoped() {
             None
@@ -8797,7 +9096,7 @@ pub async fn poll_session(
         server_seek_required,
         decision_reason,
         decision_reasons,
-        playback_plan,
+        playback_plan: playback_plan.map(public_playback_plan),
         plan_summary,
         job_snapshot: if access.is_scoped() {
             None
@@ -8860,8 +9159,10 @@ pub async fn end_session(
     let mut event_type = "ended".to_string();
 
     if let Some(Json(body)) = body {
-        event_type =
-            validated_progress_event_type(body.event_type.as_deref(), "ended")?.to_string();
+        event_type = match (body.event_type.as_deref(), body.position_seconds) {
+            (Some("subtitle_switch"), None) => "subtitle_switch".to_owned(),
+            _ => validated_progress_event_type(body.event_type.as_deref(), "ended")?.to_string(),
+        };
         if let Some(position_seconds) = body.position_seconds.filter(|_| session_state == "active") {
             let position_seconds = validated_progress_position(position_seconds)?;
             let duration_seconds =
@@ -8935,7 +9236,6 @@ pub async fn seek_transcode(
     let (session_row, _, binding) =
         get_session(&state, &user, &session_id.to_string(), Some("hls"), true).await?;
     family_mutation_transport(&state, &user, &headers, binding.is_some())?;
-    touch_playback_session(&state, &id, PlaybackActivityKind::Seek).await?;
     let media_file_id: String = session_row.get("media_file_id");
 
     let media_path: Option<String> = sqlx::query_scalar::<sqlx::Any, String>(
@@ -8953,7 +9253,26 @@ pub async fn seek_transcode(
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
     let transcode_params = transcode_params_from_session(&session_row, body.position_seconds);
-    let playback_plan = PlaybackJobPlan::new(
+    let prepared_bitmap = if body.prepare_bitmap || body.prepare_only {
+        let planned = playback_plan_json
+            .as_ref()
+            .and_then(|value| serde_json::from_value(value.clone()).ok());
+        prepare_bitmap_for_playback(
+            &state,
+            &media_path,
+            &media_file_id,
+            body.position_seconds,
+            planned.as_ref(),
+        )
+        .await?
+    } else {
+        None
+    };
+    if body.prepare_only {
+        return Ok(Json(json!({"ready": true})));
+    }
+    touch_playback_session(&state, &id, PlaybackActivityKind::Seek).await?;
+    let mut playback_plan = PlaybackJobPlan::new(
         session_id,
         media_file_id.clone(),
         media_path.clone(),
@@ -8963,9 +9282,12 @@ pub async fn seek_transcode(
     let _handle = if state.transcodes.snapshot(session_id).await.is_some() {
         state
             .transcodes
-            .restart_at(session_id, body.position_seconds)
+            .restart_at_prepared(session_id, body.position_seconds, prepared_bitmap)
             .await
     } else {
+        if let Some(track) = prepared_bitmap {
+            playback_plan.use_prepared_bitmap(track);
+        }
         state
             .transcodes
             .start(playback_plan, body.position_seconds)
@@ -9012,6 +9334,33 @@ pub async fn seek_transcode(
     }
 
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn prepare_bitmap_for_playback(
+    state: &AppState,
+    source: &str,
+    file_id: &str,
+    seek_seconds: f32,
+    plan: Option<&PlaybackPlan>,
+) -> ApiResult<Option<std::sync::Arc<PreparedBitmap>>> {
+    match state
+        .transcodes
+        .prepare_bitmap(source, file_id, seek_seconds, plan)
+        .await
+    {
+        BitmapPreparation::NotNeeded => Ok(None),
+        BitmapPreparation::Ready(track) => Ok(Some(track)),
+        BitmapPreparation::Pending => Err(ApiError::conflict_code(
+            "subtitle_preparing",
+            "Preparing the bitmap subtitle for this position.",
+            json!({"retry_after_ms": 1000}),
+        )),
+        BitmapPreparation::Unavailable => Err(ApiError::conflict_code(
+            "subtitle_preparation_unavailable",
+            "The bitmap subtitle could not be prepared for this position.",
+            json!({}),
+        )),
+    }
 }
 
 #[cfg(test)]

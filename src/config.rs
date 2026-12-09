@@ -936,6 +936,8 @@ impl Default for ClassifierConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlaybackConfig {
+    #[serde(default)]
+    pub conveniences: PlaybackConveniencesConfig,
     #[serde(default = "default_session_ttl_seconds")]
     pub session_ttl_seconds: u64,
     #[serde(default = "default_cleanup_interval_seconds")]
@@ -1057,6 +1059,7 @@ pub struct PlaybackConfig {
 impl Default for PlaybackConfig {
     fn default() -> Self {
         Self {
+            conveniences: PlaybackConveniencesConfig::default(),
             session_ttl_seconds: default_session_ttl_seconds(),
             cleanup_interval_seconds: default_cleanup_interval_seconds(),
             default_max_resolution: default_max_resolution(),
@@ -1116,6 +1119,27 @@ impl Default for PlaybackConfig {
             max_ffmpeg_log_bytes: None,
             profiles: PlaybackProfiles::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlaybackConveniencesConfig {
+    pub subtitle_tracks_enabled: bool,
+    pub subtitle_search_enabled: bool,
+    pub subtitle_sync_enabled: bool,
+    pub timeline_previews_enabled: bool,
+    pub subtitle_provider_for_shared_viewers: bool,
+    pub subtitle_search_file_hash: bool,
+}
+
+impl PlaybackConveniencesConfig {
+    pub(crate) fn enabled(&self) -> bool {
+        self.tracks_enabled() || self.timeline_previews_enabled
+    }
+
+    pub(crate) fn tracks_enabled(&self) -> bool {
+        self.subtitle_tracks_enabled || self.subtitle_search_enabled || self.subtitle_sync_enabled
     }
 }
 

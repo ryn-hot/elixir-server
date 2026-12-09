@@ -1,5 +1,14 @@
 use super::*;
-use crate::{config::DatabaseConfig, db::Database};
+use crate::{
+    auth::AuthService,
+    config::DatabaseConfig,
+    db::Database,
+    extensions::ExtensionManager,
+    http::tests::{test_artwork_service, test_settings_with_db},
+    library::LinkerService,
+    metadata::MetadataService,
+    secrets::SecretsManager,
+};
 use std::collections::HashSet;
 
 async fn database() -> Database {
@@ -12,6 +21,30 @@ async fn database() -> Database {
     .unwrap();
     db.run_migrations().await.unwrap();
     db
+}
+
+fn card_state(db: &Database) -> (AppState, tempfile::TempDir) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut settings = test_settings_with_db();
+    settings.library.local_root = temp.path().join("media").display().to_string();
+    settings.library.artwork_cache_dir = temp.path().join("artwork").display().to_string();
+    settings.extensions.storage_root = temp.path().join("extensions").display().to_string();
+    let auth = AuthService::new(settings.auth.clone()).unwrap();
+    let metadata = MetadataService::new(settings.metadata.clone()).unwrap();
+    let linkers = LinkerService::new(settings.classifier.clone()).unwrap();
+    let artwork = test_artwork_service(&settings).unwrap();
+    let secrets = SecretsManager::from_settings(&settings).unwrap();
+    let state = AppState::new(
+        settings,
+        db.clone(),
+        auth,
+        ExtensionManager::new(),
+        metadata,
+        linkers,
+        artwork,
+        secrets,
+    );
+    (state, temp)
 }
 
 async fn page(
@@ -238,8 +271,10 @@ async fn shelves_use_creation_and_the_current_accounts_latest_resumable_episode(
         .await
         .unwrap();
     let watch = WatchScope::new("one", &access);
+    let (state, _temp) = card_state(&db);
     let cards = cards::hydrate(
-        &db.pool,
+        &state,
+        uuid::Uuid::nil(),
         &watch,
         &access,
         &scope,
@@ -379,9 +414,18 @@ async fn disposable_postgres_library_browse() {
         .await
         .unwrap();
     let watch = WatchScope::new("account", &access);
-    let cards = cards::hydrate(&db.pool, &watch, &access, &scope, &drama.items, &[])
-        .await
-        .unwrap();
+    let (state, _temp) = card_state(&db);
+    let cards = cards::hydrate(
+        &state,
+        uuid::Uuid::nil(),
+        &watch,
+        &access,
+        &scope,
+        &drama.items,
+        &[],
+    )
+    .await
+    .unwrap();
     assert_eq!(cards[0].card.genres, ["Drama"]);
     assert_eq!(cards[0].card.year, Some(2001));
 

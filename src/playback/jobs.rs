@@ -21,6 +21,7 @@ use tokio::{
     sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     time,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
@@ -34,13 +35,34 @@ use crate::{
 };
 
 use super::{
-    ArtifactKind, ArtifactRegistry, HlsOutputLayout, PlaybackArtifact, SubtitleInfo,
-    TranscodeHandle, TranscodeParams, detect_text_subtitles, spawn_ffmpeg,
+    ArtifactKind, ArtifactRegistry, EXTERNAL_TEXT_SUBTITLE_PLAN_KEY, HlsOutputLayout,
+    PlaybackArtifact, SubtitleInfo, TranscodeHandle, TranscodeParams, detect_text_subtitles,
+    spawn_ffmpeg,
 };
 
+mod bitmap;
 mod fragment;
 
 pub type HardwareFailureCallback = Arc<dyn Fn() + Send + Sync>;
+pub(crate) const REPLACEMENT_SESSION_PLAN_KEY: &str = "_replacement_session_id";
+pub(crate) use bitmap::PreparedBitmap;
+
+pub(crate) fn has_preparable_bitmap(plan: &PlaybackPlan) -> bool {
+    bitmap::preparable_stream(plan).is_some()
+}
+
+pub(crate) enum BitmapPreparation {
+    NotNeeded,
+    Ready(Arc<PreparedBitmap>),
+    Pending,
+    Unavailable,
+}
+
+enum BitmapForLaunch {
+    Discover,
+    Legacy(Option<Arc<PreparedBitmap>>),
+    Prepared(Arc<PreparedBitmap>),
+}
 
 const DEFAULT_REMUX_JOBS: usize = 8;
 const DEFAULT_PARTIAL_TRANSCODE_JOBS: usize = 4;
@@ -51,6 +73,14 @@ const DEFAULT_STALE_SEGMENT_TIMEOUT: Duration = Duration::from_secs(90);
 const DEFAULT_MAX_LOG_BYTES: u64 = 1_048_576;
 const DEFAULT_LOG_TAIL_BYTES: u64 = 8_192;
 const DEFAULT_MAX_TEMP_DIR_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+#[error("playback job ended during preparation")]
+struct PreparationCancelled;
+
+#[derive(Debug, thiserror::Error)]
+#[error("prepared bitmap subtitle is no longer available")]
+struct PreparedBitmapError(#[source] anyhow::Error);
 
 pub fn playback_temp_root() -> PathBuf {
     std::env::temp_dir().join("elixir")
@@ -117,6 +147,7 @@ pub struct PlaybackJobPlan {
     pub media_path: String,
     pub params: TranscodeParams,
     pub playback_plan: Option<Value>,
+    prepared_bitmap: Option<Arc<PreparedBitmap>>,
 }
 
 impl PlaybackJobPlan {
@@ -133,13 +164,71 @@ impl PlaybackJobPlan {
             media_path: media_path.into(),
             params,
             playback_plan,
+            prepared_bitmap: None,
         }
+    }
+
+    pub(crate) fn use_prepared_bitmap(&mut self, track: Arc<PreparedBitmap>) {
+        self.prepared_bitmap = Some(track);
     }
 
     fn parsed_playback_plan(&self) -> Option<PlaybackPlan> {
         self.playback_plan
             .as_ref()
             .and_then(|value| serde_json::from_value(value.clone()).ok())
+    }
+
+    fn external_text_subtitle_marker(&self) -> Option<&Value> {
+        self.playback_plan
+            .as_ref()?
+            .get(EXTERNAL_TEXT_SUBTITLE_PLAN_KEY)
+    }
+
+    async fn external_text_subtitle(&self) -> Result<Option<SubtitleInfo>> {
+        let Some(marker) = self.external_text_subtitle_marker() else {
+            return Ok(None);
+        };
+        let subtitle: SubtitleInfo = serde_json::from_value(marker.clone())
+            .map_err(|_| anyhow!("invalid external text subtitle selection"))?;
+        let (path, _) = subtitle
+            .external_input()
+            .ok_or_else(|| anyhow!("invalid external text subtitle selection"))?;
+        let path = Path::new(path);
+        let canonical = fs::canonicalize(path)
+            .await
+            .context("external text subtitle is unavailable")?;
+        let metadata = fs::symlink_metadata(path)
+            .await
+            .context("external text subtitle is unavailable")?;
+        if canonical != path || !metadata.is_file() || metadata.len() == 0 {
+            return Err(anyhow!("external text subtitle is unavailable"));
+        }
+        Ok(Some(subtitle))
+    }
+
+    fn replacement_session_id(&self) -> Result<Option<Uuid>> {
+        let Some(marker) = self
+            .playback_plan
+            .as_ref()
+            .and_then(|value| value.get(REPLACEMENT_SESSION_PLAN_KEY))
+        else {
+            return Ok(None);
+        };
+        marker
+            .as_str()
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .filter(|id| *id != self.session_id)
+            .map(Some)
+            .ok_or_else(|| anyhow!("invalid playback replacement session"))
+    }
+
+    fn snapshot_playback_plan(&self) -> Option<Value> {
+        let mut plan = self.playback_plan.clone()?;
+        if let Some(fields) = plan.as_object_mut() {
+            fields.remove(EXTERNAL_TEXT_SUBTITLE_PLAN_KEY);
+            fields.remove(REPLACEMENT_SESSION_PLAN_KEY);
+        }
+        Some(plan)
     }
 }
 
@@ -343,6 +432,7 @@ impl Drop for WindowsJobObject {
 
 struct PlaybackJob {
     plan: PlaybackJobPlan,
+    stopped: CancellationToken,
     state: PlaybackJobState,
     temp_dir: PathBuf,
     artifacts: ArtifactRegistry,
@@ -351,7 +441,7 @@ struct PlaybackJob {
     #[allow(dead_code)]
     process_isolation: ProcessIsolation,
     child: Option<Child>,
-    capacity_permits: Vec<OwnedSemaphorePermit>,
+    capacity_permits: Vec<Arc<OwnedSemaphorePermit>>,
     started_at: Option<DateTime<Utc>>,
     last_progress_at: Option<DateTime<Utc>>,
     last_segment_at: Option<DateTime<Utc>>,
@@ -399,7 +489,7 @@ impl PlaybackJob {
             error_kind: self.error_kind.clone(),
             log_tail: self.log_tail.clone(),
             ffmpeg_command: self.ffmpeg_command.clone(),
-            playback_plan: self.plan.playback_plan.clone(),
+            playback_plan: self.plan.snapshot_playback_plan(),
             active_rung: active_rung_snapshot(
                 self.plan.playback_plan.as_ref(),
                 self.active_rung_id.as_deref(),
@@ -424,6 +514,7 @@ impl PlaybackJob {
 #[derive(Clone)]
 pub struct PlaybackJobManager {
     jobs: Arc<DashMap<Uuid, Arc<Mutex<PlaybackJob>>>>,
+    bitmap_tracks: Arc<bitmap::BitmapTracks>,
     capacities: Arc<JobCapacityPools>,
     startup_queue_len: Arc<AtomicUsize>,
     db_pool: AnyPool,
@@ -480,6 +571,7 @@ impl PlaybackJobManager {
     ) -> Self {
         Self {
             jobs: Arc::new(DashMap::new()),
+            bitmap_tracks: Arc::default(),
             capacities: Arc::new(JobCapacityPools {
                 hls: Arc::new(Semaphore::new(capacity_limits.hls_jobs())),
                 remux: Arc::new(Semaphore::new(capacity_limits.direct_streams())),
@@ -522,6 +614,29 @@ impl PlaybackJobManager {
         true
     }
 
+    /// Prepare the selected packets without starting a playback job or holding
+    /// a transcode permit. The caller must authorize and revalidate each poll.
+    pub(crate) async fn prepare_bitmap(
+        &self,
+        source: &str,
+        file_id: &str,
+        seek_seconds: f32,
+        plan: Option<&PlaybackPlan>,
+    ) -> BitmapPreparation {
+        match self
+            .bitmap_tracks
+            .request(source, file_id, seek_seconds, plan, Duration::from_secs(20))
+            .await
+        {
+            bitmap::Preparation::NotNeeded => BitmapPreparation::NotNeeded,
+            bitmap::Preparation::Ready(track) => BitmapPreparation::Ready(track),
+            bitmap::Preparation::Running(_) | bitmap::Preparation::Busy(_) => {
+                BitmapPreparation::Pending
+            }
+            bitmap::Preparation::Unavailable => BitmapPreparation::Unavailable,
+        }
+    }
+
     pub async fn start(
         &self,
         mut plan: PlaybackJobPlan,
@@ -532,7 +647,11 @@ impl PlaybackJobManager {
         if let Some(handle) = self.existing_handle(plan.session_id).await? {
             return Ok(handle);
         }
-        self.launch_with_hardware_fallback(plan, PlaybackJobState::Planned)
+        let bitmap = plan
+            .prepared_bitmap
+            .take()
+            .map_or(BitmapForLaunch::Discover, BitmapForLaunch::Prepared);
+        self.launch_with_hardware_fallback(plan, PlaybackJobState::Planned, Vec::new(), bitmap)
             .await
     }
 
@@ -541,22 +660,62 @@ impl PlaybackJobManager {
         session_id: Uuid,
         logical_position_seconds: f32,
     ) -> Result<TranscodeHandle> {
+        self.restart_at_prepared(session_id, logical_position_seconds, None)
+            .await
+    }
+
+    pub(crate) async fn restart_at_prepared(
+        &self,
+        session_id: Uuid,
+        logical_position_seconds: f32,
+        prepared: Option<Arc<PreparedBitmap>>,
+    ) -> Result<TranscodeHandle> {
         let _startup_queue_guard = StartupQueueGuard::new(self.startup_queue_len.clone());
         let entry = self
             .jobs
             .get(&session_id)
             .map(|entry| entry.value().clone())
             .ok_or_else(|| anyhow!("playback job not found"))?;
-        let mut plan = {
+        let (mut seek_plan, stopped) = {
+            let job = entry.lock().await;
+            (job.plan.clone(), job.stopped.clone())
+        };
+        seek_plan.params.seek_seconds = logical_position_seconds;
+        let exact_plan = seek_plan.parsed_playback_plan();
+        // The predecessor remains available while a cold legacy seek resolves
+        // its bitmap track or an opted-in preparation is checked against it.
+        let bitmap = if let Some(track) = prepared {
+            track.validate(&seek_plan, exact_plan.as_ref()).await?;
+            BitmapForLaunch::Prepared(track)
+        } else {
+            let track = tokio::select! {
+                biased;
+                _ = stopped.cancelled() => return Err(PreparationCancelled.into()),
+                track = self.bitmap_tracks.legacy_prepare(&seek_plan, exact_plan.as_ref()) => track,
+            };
+            BitmapForLaunch::Legacy(track)
+        };
+        let (snapshot, retained) = {
             let mut job = entry.lock().await;
+            let registered = self.jobs.get(&session_id);
+            if stopped.is_cancelled()
+                || job.state == PlaybackJobState::Restarting
+                || !registered
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current.value(), &entry))
+            {
+                return Err(PreparationCancelled.into());
+            }
             job.state = PlaybackJobState::Restarting;
             job.last_progress_at = Some(Utc::now());
             job.plan.params.seek_seconds = logical_position_seconds;
-            job.snapshot()
+            let retained =
+                matching_capacity(&job.capacity_permits, &self.capacity_specs(&job.plan));
+            (job.snapshot(), retained)
         };
         self.persist_snapshot_json(
             session_id,
-            &plan.to_json(),
+            &snapshot.to_json(),
             Some(PlaybackJobState::Restarting),
         )
         .await?;
@@ -564,14 +723,22 @@ impl PlaybackJobManager {
         self.stop_process_and_remove_dir(&entry, true, "restart")
             .await;
 
-        let mut restart_plan = {
+        let restart_plan = {
             let job = entry.lock().await;
-            job.plan.clone()
+            if job.state != PlaybackJobState::Restarting {
+                return Err(anyhow!("playback job is no longer restarting"));
+            }
+            let mut plan = job.plan.clone();
+            plan.params.seek_seconds = logical_position_seconds;
+            plan
         };
-        restart_plan.params.seek_seconds = logical_position_seconds;
-        plan.logical_start_seconds = logical_position_seconds;
-        self.launch_with_hardware_fallback(restart_plan, PlaybackJobState::Restarting)
-            .await
+        self.launch_with_hardware_fallback(
+            restart_plan,
+            PlaybackJobState::Restarting,
+            retained,
+            bitmap,
+        )
+        .await
     }
 
     pub async fn stop(&self, session_id: Uuid, reason: &str) {
@@ -586,6 +753,7 @@ impl PlaybackJobManager {
         let stopping = {
             let mut job = entry.lock().await;
             job.state = PlaybackJobState::Stopping;
+            job.stopped.cancel();
             job.error = Some(reason.to_string());
             job.last_progress_at = Some(Utc::now());
             job.snapshot()
@@ -755,7 +923,16 @@ impl PlaybackJobManager {
             .jobs
             .get(&session_id)
             .map(|entry| entry.value().clone())?;
-        entry.lock().await.subtitle_delay_seconds
+        let job = entry.lock().await;
+        if matches!(
+            job.plan.params.delivery,
+            Delivery::HlsFmp4 | Delivery::HlsAdaptiveFmp4
+        ) {
+            // fMP4 sidecar cues already use the fragment clock. Only MPEG-TS
+            // needs the offset inferred from its first video segment.
+            return Some(0.0);
+        }
+        job.subtitle_delay_seconds
     }
 
     pub async fn seek_seconds(&self, session_id: Uuid) -> Option<f64> {
@@ -886,6 +1063,8 @@ impl PlaybackJobManager {
                 is_default: idx == 0,
                 is_forced: false,
                 is_hearing_impaired: false,
+                external_path: None,
+                external_seek_seconds: None,
             });
         }
         let artifacts = ArtifactRegistry::for_plan(mode, delivery, subtitle_count);
@@ -904,6 +1083,7 @@ impl PlaybackJobManager {
             state: PlaybackJobState::Running,
             temp_dir: temp_dir.clone(),
             artifacts,
+            stopped: CancellationToken::new(),
             process_id: None,
             process_group_id: None,
             process_isolation: ProcessIsolation::none(),
@@ -974,20 +1154,32 @@ impl PlaybackJobManager {
         &self,
         mut plan: PlaybackJobPlan,
         mut initial_state: PlaybackJobState,
+        mut retained: Vec<Arc<OwnedSemaphorePermit>>,
+        bitmap: BitmapForLaunch,
     ) -> Result<TranscodeHandle> {
         let mut retried_with_software = false;
         loop {
             let attempted_plan = plan.clone();
             let fallback_allowed = job_plan_allows_hardware_software_fallback(&attempted_plan);
-            match self.launch(attempted_plan.clone(), initial_state).await {
+            match self
+                .launch(attempted_plan.clone(), initial_state, &retained, &bitmap)
+                .await
+            {
                 Ok(handle) => return Ok(handle),
-                Err(err) if fallback_allowed && !retried_with_software => {
+                Err(err)
+                    if fallback_allowed
+                        && !retried_with_software
+                        && !err.is::<PreparationCancelled>()
+                        && !err.is::<PreparedBitmapError>() =>
+                {
                     retried_with_software = true;
                     let Some(fallback_plan) =
                         software_fallback_job_plan(&attempted_plan, &err.to_string())
                     else {
                         return Err(err);
                     };
+                    self.replacement_predecessor(&fallback_plan).await?;
+                    retained = matching_capacity(&retained, &self.capacity_specs(&fallback_plan));
                     if let Some(value) = fallback_plan.playback_plan.as_ref() {
                         let _ = self
                             .persist_playback_plan_json(fallback_plan.session_id, value)
@@ -1005,13 +1197,24 @@ impl PlaybackJobManager {
         &self,
         plan: PlaybackJobPlan,
         initial_state: PlaybackJobState,
+        retained: &[Arc<OwnedSemaphorePermit>],
+        bitmap: &BitmapForLaunch,
     ) -> Result<TranscodeHandle> {
         // The public start/restart caller retains its startup guard across
         // this entire attempt AND any hardware/software fallback between them.
         let session_id = plan.session_id;
+        let predecessor = self.replacement_predecessor(&plan).await?;
+        let playback_plan = plan.parsed_playback_plan();
+        let external_text = if playback_plan
+            .as_ref()
+            .is_some_and(|plan| plan.subtitle_action == StreamAction::ConvertTextToWebvtt)
+        {
+            plan.external_text_subtitle().await?
+        } else {
+            None
+        };
         let temp_dir = self.make_temp_dir(session_id).await?;
         let log_path = temp_dir.join("ffmpeg.log");
-        let playback_plan = plan.parsed_playback_plan();
         let active_rung_id = playback_plan
             .as_ref()
             .and_then(|plan| plan.adaptive_ladder.as_ref())
@@ -1025,6 +1228,7 @@ impl PlaybackJobManager {
         };
         let job = PlaybackJob {
             plan: plan.clone(),
+            stopped: CancellationToken::new(),
             state: first_state,
             temp_dir: temp_dir.clone(),
             artifacts,
@@ -1057,12 +1261,45 @@ impl PlaybackJobManager {
                 .await?;
         }
 
-        let permits = self.acquire_capacity(&plan).await?;
+        let stopped = job.lock().await.stopped.clone();
+        let cached_bitmap = match bitmap {
+            BitmapForLaunch::Prepared(track) => Some(track.clone()),
+            BitmapForLaunch::Legacy(track) => track.clone(),
+            BitmapForLaunch::Discover => tokio::select! {
+                biased;
+                _ = stopped.cancelled() => return Err(PreparationCancelled.into()),
+                track = self.bitmap_tracks.legacy_prepare(&plan, playback_plan.as_ref()) => track,
+            },
+        };
+        let bitmap_plan = match (cached_bitmap, playback_plan.as_ref()) {
+            (Some(track), Some(playback_plan)) => {
+                match track.link_plan(&plan, playback_plan, &temp_dir).await {
+                    Ok(plan) => Some(plan),
+                    Err(error) if matches!(bitmap, BitmapForLaunch::Prepared(_)) => {
+                        self.fail_job(session_id, "bitmap_preparation_failed", None, true)
+                            .await;
+                        return Err(PreparedBitmapError(error).into());
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "could not use prepared embedded bitmap track");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        let permits = self.acquire_capacity(&plan, retained, predecessor).await?;
         let subtitles = match playback_plan.as_ref() {
             Some(playback_plan)
                 if playback_plan.subtitle_action == StreamAction::ConvertTextToWebvtt =>
             {
-                detect_text_subtitles(&plan.media_path, playback_plan.selected_subtitle_track).await
+                if let Some(subtitle) = external_text {
+                    vec![subtitle]
+                } else {
+                    detect_text_subtitles(&plan.media_path, playback_plan.selected_subtitle_track)
+                        .await
+                }
             }
             None if plan.params.mode == PlaybackMode::SubtitleTranscode => {
                 detect_text_subtitles(&plan.media_path, None).await
@@ -1070,44 +1307,87 @@ impl PlaybackJobManager {
             _ => Vec::new(),
         };
         let layout = HlsOutputLayout::for_job(&temp_dir, plan.params.mode, plan.params.delivery);
-        let spawned = match spawn_ffmpeg(
+        if let Err(error) = self.replacement_predecessor(&plan).await {
+            drop(permits);
+            self.stop_process_and_remove_dir(&job, true, "replacement_not_current")
+                .await;
+            self.jobs
+                .remove_if(&session_id, |_, current| Arc::ptr_eq(current, &job));
+            return Err(error);
+        }
+        let spawn = spawn_ffmpeg(
             &plan.media_path,
             &plan.params,
-            playback_plan.as_ref(),
+            bitmap_plan.as_ref().or(playback_plan.as_ref()),
             &layout,
             &log_path,
             &temp_dir,
             &subtitles,
-        )
-        .await
-        {
+        );
+        let spawned = tokio::select! {
+            biased;
+            _ = stopped.cancelled() => return Err(PreparationCancelled.into()),
+            result = spawn => result,
+        };
+        let spawned = match spawned {
             Ok(child) => child,
             Err(err) => {
                 drop(permits);
+                if stopped.is_cancelled() {
+                    return Err(PreparationCancelled.into());
+                }
                 self.fail_job(session_id, "spawn_failed", Some(err.to_string()), true)
                     .await;
                 return Err(err);
             }
         };
         let child = spawned.child;
-        let ffmpeg_command = redact_ffmpeg_command(&spawned.command_line);
+        let mut ffmpeg_command = redact_ffmpeg_command(&spawned.command_line);
+        let bitmap_path = temp_dir.join(bitmap::JOB_BITMAP_NAME);
+        for (raw, redacted) in spawned.command_line.iter().zip(&mut ffmpeg_command) {
+            if Path::new(raw) == bitmap_path {
+                *redacted = "[embedded bitmap subtitle]".to_owned();
+            }
+        }
+        if let Some(path) = subtitles
+            .iter()
+            .find_map(|subtitle| subtitle.external_path.as_deref())
+        {
+            for (raw, redacted) in spawned.command_line.iter().zip(&mut ffmpeg_command) {
+                if raw == path {
+                    *redacted = "[external subtitle]".to_owned();
+                }
+            }
+        }
         let process_id = child.id();
         let process_group_id = process_group_id(process_id);
         let process_isolation = ProcessIsolation::attach(&child);
         let snapshot = {
-            let mut job = job.lock().await;
-            job.artifacts =
+            let mut locked = job.lock().await;
+            let registered = self.jobs.get(&session_id);
+            if stopped.is_cancelled()
+                || !matches!(
+                    locked.state,
+                    PlaybackJobState::Starting | PlaybackJobState::Restarting
+                )
+                || !registered
+                    .as_ref()
+                    .is_some_and(|entry| Arc::ptr_eq(entry.value(), &job))
+            {
+                return Err(PreparationCancelled.into());
+            }
+            locked.artifacts =
                 ArtifactRegistry::for_plan(plan.params.mode, plan.params.delivery, subtitles.len());
-            job.subtitles = subtitles;
-            job.child = Some(child);
-            job.process_id = process_id;
-            job.process_group_id = process_group_id;
-            job.process_isolation = process_isolation;
-            job.capacity_permits = permits;
-            job.ffmpeg_command = Some(ffmpeg_command);
-            job.started_at = Some(Utc::now());
-            job.last_progress_at = Some(Utc::now());
-            job.snapshot()
+            locked.subtitles = subtitles;
+            locked.child = Some(child);
+            locked.process_id = process_id;
+            locked.process_group_id = process_group_id;
+            locked.process_isolation = process_isolation;
+            locked.capacity_permits = permits;
+            locked.ffmpeg_command = Some(ffmpeg_command);
+            locked.started_at = Some(Utc::now());
+            locked.last_progress_at = Some(Utc::now());
+            locked.snapshot()
         };
         self.persist_snapshot_json(session_id, &snapshot.to_json(), None)
             .await?;
@@ -1339,9 +1619,28 @@ impl PlaybackJobManager {
         else {
             return;
         };
-        let (log_path, planned_hardware_api) = {
+        let (log_path, planned_hardware_api, external_path, bitmap_path, staging_retry) = {
             let job = entry.lock().await;
-            (job.log_path.clone(), job_planned_hardware_api(&job))
+            let external_path = job
+                .subtitles
+                .iter()
+                .find_map(|subtitle| subtitle.external_path.clone());
+            let staging_retry = job.plan.replacement_session_id().ok().flatten().is_some()
+                && matches!(
+                    job.state,
+                    PlaybackJobState::Planned
+                        | PlaybackJobState::Starting
+                        | PlaybackJobState::Restarting
+                        | PlaybackJobState::PlaylistReady
+                )
+                && job_plan_allows_hardware_software_fallback(&job.plan);
+            (
+                job.log_path.clone(),
+                job_planned_hardware_api(&job),
+                external_path,
+                job.temp_dir.join(bitmap::JOB_BITMAP_NAME),
+                staging_retry,
+            )
         };
         let log_tail = read_log_tail(&log_path, self.limits.log_tail_bytes)
             .await
@@ -1366,7 +1665,17 @@ impl PlaybackJobManager {
             Some(detail) => format!("{reason}: {detail}"),
             None => reason.to_string(),
         };
-        let redacted_log_tail = log_tail.map(redact_log_tail);
+        let redacted_log_tail = log_tail.map(|tail| {
+            let tail = if let Some(path) = external_path.as_deref() {
+                tail.replace(path, "[external subtitle]")
+            } else {
+                tail
+            };
+            redact_log_tail(tail.replace(
+                bitmap_path.to_string_lossy().as_ref(),
+                "[embedded bitmap subtitle]",
+            ))
+        });
         if stop_process {
             self.stop_process_and_remove_dir(&entry, true, reason).await;
         }
@@ -1388,7 +1697,7 @@ impl PlaybackJobManager {
             .persist_snapshot_json(
                 session_id,
                 &snapshot.to_json(),
-                Some(PlaybackJobState::Failed),
+                (!staging_retry).then_some(PlaybackJobState::Failed),
             )
             .await;
     }
@@ -1420,6 +1729,7 @@ impl PlaybackJobManager {
     ) {
         let (mut child, process_group_id, process_isolation, temp_dir, permits) = {
             let mut job = job.lock().await;
+            job.stopped.cancel();
             let child = job.child.take();
             let process_isolation =
                 std::mem::replace(&mut job.process_isolation, ProcessIsolation::none());
@@ -1492,7 +1802,7 @@ impl PlaybackJobManager {
         Ok(())
     }
 
-    async fn acquire_capacity(&self, plan: &PlaybackJobPlan) -> Result<Vec<OwnedSemaphorePermit>> {
+    fn capacity_specs(&self, plan: &PlaybackJobPlan) -> Vec<(Arc<Semaphore>, usize)> {
         let mut permit_specs = vec![(self.capacities.hls.clone(), 1_usize)];
         match plan.params.mode {
             PlaybackMode::DirectStream => permit_specs.push((self.capacities.remux.clone(), 1)),
@@ -1513,20 +1823,115 @@ impl PlaybackJobManager {
             permit_specs.push((self.capacities.hardware.clone(), 1));
         }
 
-        let total_weight = permit_specs.iter().map(|(_, weight)| *weight).sum();
-        let mut permits = Vec::with_capacity(total_weight);
-        for (semaphore, weight) in permit_specs {
+        permit_specs
+    }
+
+    async fn acquire_capacity(
+        &self,
+        plan: &PlaybackJobPlan,
+        retained: &[Arc<OwnedSemaphorePermit>],
+        predecessor: Option<Uuid>,
+    ) -> Result<Vec<Arc<OwnedSemaphorePermit>>> {
+        let specs = self.capacity_specs(plan);
+        let mut available = matching_capacity(retained, &specs);
+        for permit in self.replacement_capacity(plan, predecessor, &specs).await {
+            if !available.iter().any(|held| Arc::ptr_eq(held, &permit)) {
+                available.push(permit);
+            }
+        }
+
+        let mut permits = Vec::with_capacity(specs.iter().map(|(_, weight)| *weight).sum());
+        for (semaphore, weight) in specs {
+            let mut held = available
+                .iter()
+                .filter(|permit| Arc::ptr_eq(permit.semaphore(), &semaphore));
             for _ in 0..weight {
-                permits.push(
-                    semaphore
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .context("playback job capacity semaphore closed")?,
-                );
+                if let Some(permit) = held.next() {
+                    permits.push(permit.clone());
+                } else {
+                    permits.push(Arc::new(
+                        semaphore
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .context("playback job capacity semaphore closed")?,
+                    ));
+                }
             }
         }
         Ok(permits)
+    }
+
+    async fn replacement_predecessor(&self, plan: &PlaybackJobPlan) -> Result<Option<Uuid>> {
+        let Some(previous_id) = plan.replacement_session_id()? else {
+            return Ok(None);
+        };
+
+        // The private marker only locates a predecessor. The persisted active session
+        // and current account binding authorize the operation even when no job can lend.
+        let predecessor_active = sqlx::query_scalar::<_, i64>(
+            "SELECT CAST(CASE WHEN prior.state='active' THEN 1 ELSE 0 END AS BIGINT)
+             FROM playback_sessions staged
+             LEFT JOIN playback_sessions prior ON prior.id=$2
+             JOIN account_sessions account ON account.id=staged.account_session_id
+             JOIN profile_authorization_revisions revision
+                ON revision.profile_id=staged.profile_id AND revision.home_id=staged.home_id
+             WHERE staged.id=$1 AND staged.media_file_id=$3 AND staged.state='active'
+               AND account.revoked_at IS NULL AND account.user_id=staged.user_id
+               AND account.home_id=staged.home_id AND account.active_profile_id=staged.profile_id
+               AND account.profile_selection_revision=staged.profile_selection_revision
+               AND revision.revision=staged.capability_revision
+               AND (
+                   (prior.state='active'
+                    AND prior.id=staged.replacement_session_id
+                    AND prior.media_file_id=staged.media_file_id AND prior.user_id=staged.user_id
+                    AND prior.account_session_id=staged.account_session_id
+                    AND prior.home_id=staged.home_id AND prior.profile_id=staged.profile_id
+                    AND prior.capability_revision=staged.capability_revision
+                    AND prior.profile_selection_revision=staged.profile_selection_revision
+                    AND ((staged.selected_item_type='movie' AND prior.selected_item_type='movie'
+                          AND prior.selected_item_id=staged.selected_item_id)
+                         OR (COALESCE(staged.selected_item_type,'')<>'movie'
+                             AND COALESCE(prior.selected_item_type,'')<>'movie'
+                             AND prior.selected_episode_id=staged.selected_episode_id)))
+                   OR (COALESCE(prior.state,'')<>'active'
+                       AND (staged.replacement_session_id=$2 OR staged.replacement_session_id IS NULL))
+               )",
+        )
+        .bind(plan.session_id.to_string())
+        .bind(previous_id.to_string())
+        .bind(&plan.media_file_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .context("checking playback replacement capacity scope")?
+        .ok_or_else(|| anyhow!("playback replacement is no longer current"))?;
+        Ok((predecessor_active == 1).then_some(previous_id))
+    }
+
+    async fn replacement_capacity(
+        &self,
+        plan: &PlaybackJobPlan,
+        previous_id: Option<Uuid>,
+        permit_specs: &[(Arc<Semaphore>, usize)],
+    ) -> Vec<Arc<OwnedSemaphorePermit>> {
+        let Some(previous_id) = previous_id else {
+            return Vec::new();
+        };
+        let Some(previous) = self
+            .jobs
+            .get(&previous_id)
+            .map(|entry| entry.value().clone())
+        else {
+            return Vec::new();
+        };
+        let previous = previous.lock().await;
+        if !previous.state.is_ready()
+            || previous.plan.media_file_id != plan.media_file_id
+            || previous.plan.media_path != plan.media_path
+        {
+            return Vec::new();
+        }
+        matching_capacity(&previous.capacity_permits, permit_specs)
     }
 
     async fn make_temp_dir(&self, session_id: Uuid) -> Result<PathBuf> {
@@ -1589,6 +1994,22 @@ impl PlaybackJobManager {
         .await?;
         Ok(())
     }
+}
+
+fn matching_capacity(
+    held: &[Arc<OwnedSemaphorePermit>],
+    specs: &[(Arc<Semaphore>, usize)],
+) -> Vec<Arc<OwnedSemaphorePermit>> {
+    let mut matching = Vec::new();
+    for (semaphore, weight) in specs {
+        matching.extend(
+            held.iter()
+                .filter(|permit| Arc::ptr_eq(permit.semaphore(), semaphore))
+                .take(*weight)
+                .cloned(),
+        );
+    }
+    matching
 }
 
 fn job_plan_allows_hardware_software_fallback(plan: &PlaybackJobPlan) -> bool {
@@ -1808,8 +2229,19 @@ fn software_fallback_job_plan(plan: &PlaybackJobPlan, reason: &str) -> Option<Pl
         }
     }
 
+    let mut value = serde_json::to_value(playback_plan).ok()?;
+    for key in [
+        EXTERNAL_TEXT_SUBTITLE_PLAN_KEY,
+        REPLACEMENT_SESSION_PLAN_KEY,
+    ] {
+        if let Some(marker) = plan.playback_plan.as_ref().and_then(|raw| raw.get(key)) {
+            value
+                .as_object_mut()?
+                .insert(key.to_owned(), marker.clone());
+        }
+    }
     let mut fallback = plan.clone();
-    fallback.playback_plan = serde_json::to_value(playback_plan).ok();
+    fallback.playback_plan = Some(value);
     Some(fallback)
 }
 
@@ -2412,12 +2844,12 @@ mod tests {
             None,
         );
 
-        let direct_permits = manager.acquire_capacity(&direct_plan).await?;
-        let video_permits = manager.acquire_capacity(&video_plan).await?;
+        let direct_permits = manager.acquire_capacity(&direct_plan, &[], None).await?;
+        let video_permits = manager.acquire_capacity(&video_plan, &[], None).await?;
 
         let partial_result = time::timeout(
             Duration::from_millis(100),
-            manager.acquire_capacity(&partial_plan),
+            manager.acquire_capacity(&partial_plan, &[], None),
         )
         .await;
         assert!(
@@ -2427,7 +2859,7 @@ mod tests {
 
         let second_direct = time::timeout(
             Duration::from_millis(50),
-            manager.acquire_capacity(&direct_plan),
+            manager.acquire_capacity(&direct_plan, &[], None),
         )
         .await;
         assert!(
@@ -2437,7 +2869,7 @@ mod tests {
 
         let second_video = time::timeout(
             Duration::from_millis(50),
-            manager.acquire_capacity(&video_plan),
+            manager.acquire_capacity(&video_plan, &[], None),
         )
         .await;
         assert!(
@@ -2451,7 +2883,7 @@ mod tests {
         assert!(
             time::timeout(
                 Duration::from_millis(100),
-                manager.acquire_capacity(&direct_plan)
+                manager.acquire_capacity(&direct_plan, &[], None)
             )
             .await
             .is_ok_and(|result| result.is_ok())
@@ -2459,11 +2891,154 @@ mod tests {
         assert!(
             time::timeout(
                 Duration::from_millis(100),
-                manager.acquire_capacity(&video_plan)
+                manager.acquire_capacity(&video_plan, &[], None)
             )
             .await
             .is_ok_and(|result| result.is_ok())
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_replacement_shares_one_hls_and_video_slot_until_both_release() -> Result<()> {
+        let (_, database) = test_manager().await?;
+        let pool = &database.pool;
+        let manager = PlaybackJobManager::with_capacity_limits(
+            pool.clone(),
+            PlaybackJobCapacityLimits {
+                max_hls_jobs: Some(1),
+                max_video_transcodes: Some(1),
+                ..PlaybackJobCapacityLimits::default()
+            },
+            PlaybackJobLimits::default(),
+        );
+        let prior = Uuid::new_v4();
+        let staged = Uuid::new_v4();
+        insert_session(pool, prior).await?;
+        let (user, file): (String, String) =
+            sqlx::query_as("SELECT user_id,media_file_id FROM playback_sessions WHERE id=$1")
+                .bind(prior.to_string())
+                .fetch_one(pool)
+                .await?;
+        // The IDs can be reused across these separate account tables.
+        sqlx::query("INSERT INTO homes (id,owner_user_id,name) VALUES ($1,$1,'Fixture Home')")
+            .bind(&user)
+            .execute(pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO profiles (id,home_id,user_id,profile_type,display_name)
+             VALUES ($1,$1,$1,'account','Fixture Profile')",
+        )
+        .bind(&user)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO account_sessions (id,user_id,home_id,active_profile_id,expires_at)
+             VALUES ($1,$1,$1,$1,'2099-01-01 00:00:00')",
+        )
+        .bind(&user)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO profile_authorization_revisions (profile_id,home_id) VALUES ($1,$1)",
+        )
+        .bind(&user)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "UPDATE playback_sessions SET account_session_id=$1,home_id=$1,profile_id=$1,
+                capability_revision=1,profile_selection_revision=1,
+                selected_item_type='movie',selected_item_id='fixture-item' WHERE id=$2",
+        )
+        .bind(&user)
+        .bind(prior.to_string())
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO playback_sessions
+             (id,user_id,media_file_id,mode,state,account_session_id,home_id,profile_id,
+              capability_revision,profile_selection_revision,selected_item_type,selected_item_id,replacement_session_id)
+             VALUES ($1,$2,$3,'video_transcode','active',$2,$2,$2,1,1,'movie','fixture-item',$4)",
+        ).bind(staged.to_string()).bind(&user).bind(&file).bind(prior.to_string()).execute(pool).await?;
+
+        let temp = tempdir()?;
+        manager
+            .insert_test_job(prior, temp.path().to_path_buf(), 0)
+            .await;
+        let entry = manager
+            .jobs
+            .get(&prior)
+            .context("prior job")?
+            .value()
+            .clone();
+        let mut prior_plan = entry.lock().await.plan.clone();
+        prior_plan.media_file_id = file;
+        let prior_permits = manager.acquire_capacity(&prior_plan, &[], None).await?;
+        {
+            let mut job = entry.lock().await;
+            job.plan = prior_plan.clone();
+            job.capacity_permits = prior_permits;
+        }
+
+        let mut replacement = prior_plan;
+        replacement.session_id = staged;
+        replacement.playback_plan = Some(json!({ "_replacement_session_id": prior }));
+        assert!(
+            replacement
+                .snapshot_playback_plan()
+                .unwrap()
+                .get(REPLACEMENT_SESSION_PLAN_KEY)
+                .is_none()
+        );
+        sqlx::query("UPDATE playback_sessions SET selected_item_id='another-item' WHERE id=$1")
+            .bind(staged.to_string())
+            .execute(pool)
+            .await?;
+        assert!(manager.replacement_predecessor(&replacement).await.is_err());
+        sqlx::query("UPDATE playback_sessions SET selected_item_id='fixture-item' WHERE id=$1")
+            .bind(staged.to_string())
+            .execute(pool)
+            .await?;
+
+        let predecessor = manager.replacement_predecessor(&replacement).await?;
+        assert_eq!(predecessor, Some(prior));
+        let staged_permits = time::timeout(
+            Duration::from_secs(1),
+            manager.acquire_capacity(&replacement, &[], predecessor),
+        )
+        .await
+        .context("same-scope replacement waited for the occupied slot")??;
+        assert_eq!(staged_permits.len(), 2);
+        drop(staged_permits);
+        assert_eq!(manager.capacities.hls.available_permits(), 0);
+        assert_eq!(manager.capacities.video.available_permits(), 0);
+
+        let staged_permits = time::timeout(
+            Duration::from_secs(1),
+            manager.acquire_capacity(&replacement, &[], predecessor),
+        )
+        .await??;
+        entry.lock().await.capacity_permits.clear();
+        assert_eq!(manager.capacities.hls.available_permits(), 0);
+        assert_eq!(manager.capacities.video.available_permits(), 0);
+        drop(staged_permits);
+        assert_eq!(manager.capacities.hls.available_permits(), 1);
+        assert_eq!(manager.capacities.video.available_permits(), 1);
+        sqlx::query("UPDATE playback_sessions SET state='ended' WHERE id=$1")
+            .bind(prior.to_string())
+            .execute(pool)
+            .await?;
+        assert_eq!(manager.replacement_predecessor(&replacement).await?, None);
+        sqlx::query("UPDATE playback_sessions SET replacement_session_id=NULL WHERE id=$1")
+            .bind(staged.to_string())
+            .execute(pool)
+            .await?;
+        assert_eq!(manager.replacement_predecessor(&replacement).await?, None);
+        sqlx::query("UPDATE playback_sessions SET state='ended' WHERE id=$1")
+            .bind(staged.to_string())
+            .execute(pool)
+            .await?;
+        assert!(manager.replacement_predecessor(&replacement).await.is_err());
         Ok(())
     }
 
@@ -2626,6 +3201,7 @@ mod tests {
     ) -> PlaybackJob {
         let session_id = Uuid::new_v4();
         PlaybackJob {
+            stopped: CancellationToken::new(),
             plan: PlaybackJobPlan::new(
                 session_id,
                 "media-file",
@@ -2746,6 +3322,7 @@ mod tests {
         let temp = tempdir()?;
         let playback_plan = test_adaptive_playback_plan();
         let job = PlaybackJob {
+            stopped: CancellationToken::new(),
             plan: PlaybackJobPlan::new(
                 session_id,
                 "media-file",
@@ -2969,14 +3546,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_releases_existing_capacity_permit_before_relaunch() -> Result<()> {
+    async fn restart_reuses_its_capacity_while_a_staged_successor_holds_it() -> Result<()> {
         let (manager, database) = test_manager().await?;
         let session_id = Uuid::new_v4();
         insert_session(&database.pool, session_id).await?;
         let temp = tempdir()?;
-        let permit = manager.capacities.video.clone().acquire_owned().await?;
+        let permit = Arc::new(manager.capacities.video.clone().acquire_owned().await?);
+        let staged_successor = permit.clone();
 
         let job = PlaybackJob {
+            stopped: CancellationToken::new(),
             plan: PlaybackJobPlan::new(
                 session_id,
                 "media-file",
@@ -3018,6 +3597,9 @@ mod tests {
             result.unwrap().is_err(),
             "missing media should fail after acquiring restart capacity"
         );
+        assert_eq!(manager.capacities.video.available_permits(), 0);
+        drop(staged_successor);
+        assert_eq!(manager.capacities.video.available_permits(), 1);
         Ok(())
     }
 
@@ -3029,6 +3611,7 @@ mod tests {
         let temp = tempdir()?;
         let permit = manager.capacities.video.clone().acquire_owned().await?;
         let job = PlaybackJob {
+            stopped: CancellationToken::new(),
             plan: PlaybackJobPlan::new(
                 session_id,
                 "media-file",
@@ -3047,7 +3630,7 @@ mod tests {
             process_group_id: None,
             process_isolation: ProcessIsolation::none(),
             child: None,
-            capacity_permits: vec![permit],
+            capacity_permits: vec![Arc::new(permit)],
             started_at: Some(Utc::now()),
             last_progress_at: Some(Utc::now()),
             last_segment_at: Some(Utc::now()),
@@ -3269,6 +3852,7 @@ mod tests {
         )
         .await?;
         let job = PlaybackJob {
+            stopped: CancellationToken::new(),
             plan: PlaybackJobPlan::new(
                 session_id,
                 "media-file",
@@ -3478,6 +4062,7 @@ mod tests {
         let before = PLAYBACK_PROCESS_EXITS.with_label_values(&labels).get();
 
         let job = PlaybackJob {
+            stopped: CancellationToken::new(),
             plan: PlaybackJobPlan::new(
                 session_id,
                 "media-file",
@@ -3557,6 +4142,7 @@ mod tests {
         let mut guard = ProcessGroupTestGuard::new(pid);
 
         let job = PlaybackJob {
+            stopped: CancellationToken::new(),
             plan: PlaybackJobPlan::new(
                 session_id,
                 "media-file",

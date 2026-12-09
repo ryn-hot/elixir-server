@@ -74,6 +74,8 @@ use crate::{
     state::AppState,
 };
 
+mod playback_subtitle_search;
+
 pub(crate) fn test_settings_with_db() -> Settings {
     let master_key = general_purpose::STANDARD.encode([0u8; 32]);
     Settings {

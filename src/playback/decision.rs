@@ -1891,10 +1891,14 @@ fn planned_burn_in(
     };
 
     let filter_stream_index = if mode == SubtitleBurnInMode::AssSsaExactStyle {
-        Some(
-            subtitle_filter_stream_index(media, stream_index)
-                .ok_or_else(|| "subtitle_burn_in_filter_stream_index_missing".to_string())?,
-        )
+        if external_path.is_some() {
+            Some(0)
+        } else {
+            Some(
+                subtitle_filter_stream_index(media, stream_index)
+                    .ok_or_else(|| "subtitle_burn_in_filter_stream_index_missing".to_string())?,
+            )
+        }
     } else {
         None
     };
@@ -1903,6 +1907,7 @@ fn planned_burn_in(
         stream_index,
         filter_stream_index,
         external_path,
+        external_start_micros: None,
         codec: codec_lower,
         mode,
         reason: "selected_subtitle_requires_video_burn_in".to_string(),

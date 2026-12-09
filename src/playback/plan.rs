@@ -440,6 +440,8 @@ pub struct SubtitleBurnInPlan {
     pub filter_stream_index: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_path: Option<String>,
+    #[serde(skip)]
+    pub(crate) external_start_micros: Option<i64>,
     pub codec: String,
     pub mode: SubtitleBurnInMode,
     pub reason: String,

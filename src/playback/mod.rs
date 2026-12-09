@@ -4,12 +4,14 @@ use std::{
     fs::File as StdFile,
     path::{Path, PathBuf},
     process::Stdio,
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tokio::{
+    io::AsyncReadExt,
     process::{Child, Command},
     time,
 };
@@ -22,6 +24,7 @@ use crate::playback::plan::{
 };
 
 pub mod certification;
+pub(crate) mod conveniences;
 pub mod decision;
 pub mod hardware;
 pub mod jobs;
@@ -49,7 +52,9 @@ pub struct TranscodeParams {
     pub delivery: Delivery,
 }
 
-#[derive(Debug, Clone)]
+pub(crate) const EXTERNAL_TEXT_SUBTITLE_PLAN_KEY: &str = "_external_text_subtitle";
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SubtitleInfo {
     pub stream_index: i32,
     pub language: Option<String>,
@@ -57,6 +62,27 @@ pub struct SubtitleInfo {
     pub is_default: bool,
     pub is_forced: bool,
     pub is_hearing_impaired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_path: Option<String>,
+    #[serde(skip)]
+    external_seek_seconds: Option<f64>,
+}
+
+impl SubtitleInfo {
+    fn external_input(&self) -> Option<(&str, &'static str)> {
+        let path = self.external_path.as_deref()?;
+        if self.stream_index != 0 || !Path::new(path).is_absolute() {
+            return None;
+        }
+        let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+        let demuxer = match extension.as_str() {
+            "srt" => "srt",
+            "vtt" | "webvtt" => "webvtt",
+            "ass" | "ssa" => "ass",
+            _ => return None,
+        };
+        Some((path, demuxer))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -371,11 +397,43 @@ async fn spawn_ffmpeg(
     let args = if params.mode == PlaybackMode::DirectStream {
         build_direct_stream_ffmpeg_args(input, params, playback_plan, layout)
     } else {
-        let fps = probe_video_fps(input).await.unwrap_or(DEFAULT_FPS);
+        let mut anchored = None;
+        if matches!(
+            params.mode,
+            PlaybackMode::AudioTranscode | PlaybackMode::SubtitleTranscode
+        ) && let Some(plan) =
+            playback_plan.filter(|plan| plan.video_action == StreamAction::Copy)
+            && let [subtitle] = subtitles
+            && subtitle.external_input().is_some()
+        {
+            let mut subtitle = subtitle.clone();
+            subtitle.external_seek_seconds =
+                Some(copied_subtitle_clock(input, params, plan).await?);
+            anchored = Some(subtitle);
+        }
+        let subtitles = anchored.as_ref().map_or(subtitles, std::slice::from_ref);
+        let (fps, bitmap_start) = if anchored.is_some() {
+            (DEFAULT_FPS, None)
+        } else if let Some((path, None)) = external_burn_in_input(playback_plan) {
+            let (fps, bitmap_start) =
+                tokio::join!(probe_video_fps(input), probe_bitmap_start(path));
+            (fps.unwrap_or(DEFAULT_FPS), bitmap_start)
+        } else {
+            (probe_video_fps(input).await.unwrap_or(DEFAULT_FPS), None)
+        };
+        let timed_plan = bitmap_start.and_then(|start| {
+            let mut plan = playback_plan?.clone();
+            plan.video_output
+                .as_mut()?
+                .burn_in
+                .as_mut()?
+                .external_start_micros = Some(start);
+            Some(plan)
+        });
         build_transcode_ffmpeg_args(
             input,
             params,
-            playback_plan,
+            timed_plan.as_ref().or(playback_plan),
             layout,
             temp_dir,
             subtitles,
@@ -385,6 +443,7 @@ async fn spawn_ffmpeg(
     command.args(&args);
 
     command
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log_file));
@@ -404,6 +463,115 @@ async fn spawn_ffmpeg(
         child,
         command_line,
     })
+}
+
+// Stream copy keeps packets before the requested time when needed to decode a
+// keyframe. Measure the source clock of those same packets without encoding video.
+async fn copied_subtitle_clock(
+    input: &str,
+    params: &TranscodeParams,
+    plan: &PlaybackPlan,
+) -> Result<f64> {
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-nostdin".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-copyts".into(),
+        "-start_at_zero".into(),
+        "-ss".into(),
+        params.seek_seconds.to_string(),
+        "-protocol_whitelist".into(),
+        "file".into(),
+        "-i".into(),
+        input.to_owned(),
+        "-map".into(),
+        selected_video_map(Some(plan)),
+        "-c:v".into(),
+        "copy".into(),
+    ];
+    let fmp4 = params.delivery == Delivery::HlsFmp4;
+    if fmp4 && stream_action_enabled(Some(plan.audio_action), StreamAction::Copy) {
+        args.extend(["-map".into(), selected_audio_map(Some(plan))]);
+        if params.mode == PlaybackMode::AudioTranscode {
+            push_audio_transcode_args(&mut args, Some(plan));
+        } else {
+            args.extend(["-c:a".into(), "copy".into()]);
+        }
+    }
+    args.extend(
+        [
+            "-frames:v",
+            "1",
+            "-avoid_negative_ts",
+            "disabled",
+            "-f",
+            "framecrc",
+            "pipe:1",
+        ]
+        .map(str::to_owned),
+    );
+    let output = time::timeout(Duration::from_secs(5), async {
+        let mut child = Command::new("ffmpeg")
+            .args(args)
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        const LIMIT: usize = 64 * 1024;
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()
+            .context("missing copied subtitle clock output")?
+            .take((LIMIT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await?;
+        anyhow::ensure!(
+            bytes.len() <= LIMIT,
+            "copied subtitle clock exceeded the probe limit"
+        );
+        anyhow::ensure!(
+            child.wait().await?.success(),
+            "could not read copied subtitle clock"
+        );
+        Ok::<_, anyhow::Error>(bytes)
+    })
+    .await
+    .context("copied subtitle clock timed out")??;
+    framecrc_subtitle_origin(std::str::from_utf8(&output)?, fmp4)
+        .context("missing copied subtitle clock")
+}
+
+fn framecrc_subtitle_origin(output: &str, fmp4: bool) -> Option<f64> {
+    let mut scales = [0.0; 2];
+    let mut earliest_dts = f64::INFINITY;
+    let mut video_pts = None;
+    for line in output.lines() {
+        if let Some(header) = line.strip_prefix("#tb ") {
+            let (index, rational) = header.split_once(':')?;
+            let (num, den) = rational.trim().split_once('/')?;
+            let scale = num.parse::<f64>().ok()? / den.parse::<f64>().ok()?;
+            *scales.get_mut(index.parse::<usize>().ok()?)? = scale;
+        } else if !line.starts_with('#') && !line.trim().is_empty() {
+            let mut fields = line.split(',').map(str::trim);
+            let index = fields.next()?.parse::<usize>().ok()?;
+            let dts = fields.next()?.parse::<i64>().ok()?;
+            let pts = fields.next()?.parse::<i64>().ok()?;
+            let scale = *scales.get(index)?;
+            if !(scale > 0.0 && scale.is_finite()) || dts == i64::MIN || pts == i64::MIN {
+                return None;
+            }
+            if index == 0 && video_pts.is_none() {
+                video_pts = Some(pts as f64 * scale);
+            }
+            earliest_dts = earliest_dts.min(dts as f64 * scale);
+        }
+    }
+    // MPEG-TS gets a video-PTS offset when serving its VTT. The fMP4 muxer
+    // starts its decode clock at the earliest output packet DTS.
+    video_pts.map(|video_pts| if fmp4 { earliest_dts } else { video_pts })
 }
 
 pub(crate) fn build_direct_stream_ffmpeg_args(
@@ -522,25 +690,13 @@ pub(crate) fn build_transcode_ffmpeg_args(
     push_transcode_seek_args(&mut args, params.seek_seconds);
     push_hardware_decode_args(&mut args, playback_plan);
     args.extend(["-i".to_string(), input.to_string()]);
-    if let Some(path) = external_burn_in_input_path(playback_plan) {
-        push_external_burn_in_input_args(&mut args, path, params.seek_seconds);
+    if let Some((path, start)) = external_burn_in_input(playback_plan) {
+        push_external_burn_in_input_args(&mut args, path, params.seek_seconds, start);
     }
 
-    if !subtitles.is_empty() {
-        args.extend(
-            [
-                "-itsoffset".to_string(),
-                format!("-{}", params.seek_seconds),
-                "-ss".to_string(),
-                format!("{}", params.seek_seconds),
-                "-i".to_string(),
-                input.to_string(),
-            ]
-            .into_iter(),
-        );
-    }
+    push_text_subtitle_input_args(&mut args, input, params.seek_seconds, subtitles);
 
-    let video_filter = planned_video_filter(input, playback_plan);
+    let video_filter = planned_video_filter(input, params.seek_seconds, playback_plan);
     if let Some(filter_complex) = video_filter.filter_complex.as_ref() {
         args.push("-filter_complex".to_string());
         args.push(filter_complex.clone());
@@ -644,35 +800,13 @@ pub(crate) fn build_transcode_ffmpeg_args(
         .into_iter(),
     );
 
-    for (idx, sub) in subtitles.iter().enumerate() {
-        let subtitle_input_index = text_subtitle_input_index(playback_plan);
-        let playlist = temp_dir.join(format!("sub_{idx}.m3u8"));
-        let segment = temp_dir.join(format!("sub_{idx}_%05d.vtt"));
-        args.extend(
-            [
-                "-map".to_string(),
-                format!("{subtitle_input_index}:{}", sub.stream_index),
-                "-c:s".to_string(),
-                "webvtt".to_string(),
-                "-f".to_string(),
-                "segment".to_string(),
-                "-segment_time".to_string(),
-                segment_seconds.clone(),
-                "-segment_format".to_string(),
-                "webvtt".to_string(),
-                "-segment_list".to_string(),
-                ffmpeg_path(&playlist),
-                "-segment_list_type".to_string(),
-                "m3u8".to_string(),
-                "-segment_list_flags".to_string(),
-                "live".to_string(),
-                "-segment_list_size".to_string(),
-                "0".to_string(),
-                ffmpeg_path(&segment),
-            ]
-            .into_iter(),
-        );
-    }
+    push_text_subtitle_outputs(
+        &mut args,
+        playback_plan,
+        temp_dir,
+        subtitles,
+        &segment_seconds,
+    );
 
     args
 }
@@ -703,26 +837,19 @@ fn build_adaptive_transcode_ffmpeg_args(
     push_transcode_seek_args(&mut args, params.seek_seconds);
     push_hardware_decode_args(&mut args, Some(plan));
     args.extend(["-i".to_string(), input.to_string()]);
-    if let Some(path) = external_burn_in_input_path(Some(plan)) {
-        push_external_burn_in_input_args(&mut args, path, params.seek_seconds);
+    if let Some((path, start)) = external_burn_in_input(Some(plan)) {
+        push_external_burn_in_input_args(&mut args, path, params.seek_seconds, start);
     }
 
-    if !subtitles.is_empty() {
-        args.extend(
-            [
-                "-itsoffset".to_string(),
-                format!("-{}", params.seek_seconds),
-                "-ss".to_string(),
-                format!("{}", params.seek_seconds),
-                "-i".to_string(),
-                input.to_string(),
-            ]
-            .into_iter(),
-        );
-    }
+    push_text_subtitle_input_args(&mut args, input, params.seek_seconds, subtitles);
 
     args.push("-filter_complex".to_string());
-    args.push(adaptive_video_filter_complex(input, plan, ladder));
+    args.push(adaptive_video_filter_complex(
+        input,
+        params.seek_seconds,
+        plan,
+        ladder,
+    ));
 
     for (idx, rung) in ladder.rungs.iter().enumerate() {
         args.push("-map".to_string());
@@ -785,41 +912,14 @@ fn build_adaptive_transcode_ffmpeg_args(
         .into_iter(),
     );
 
-    for (idx, sub) in subtitles.iter().enumerate() {
-        let subtitle_input_index = text_subtitle_input_index(Some(plan));
-        let playlist = temp_dir.join(format!("sub_{idx}.m3u8"));
-        let segment = temp_dir.join(format!("sub_{idx}_%05d.vtt"));
-        args.extend(
-            [
-                "-map".to_string(),
-                format!("{subtitle_input_index}:{}", sub.stream_index),
-                "-c:s".to_string(),
-                "webvtt".to_string(),
-                "-f".to_string(),
-                "segment".to_string(),
-                "-segment_time".to_string(),
-                segment_seconds.clone(),
-                "-segment_format".to_string(),
-                "webvtt".to_string(),
-                "-segment_list".to_string(),
-                ffmpeg_path(&playlist),
-                "-segment_list_type".to_string(),
-                "m3u8".to_string(),
-                "-segment_list_flags".to_string(),
-                "live".to_string(),
-                "-segment_list_size".to_string(),
-                "0".to_string(),
-                ffmpeg_path(&segment),
-            ]
-            .into_iter(),
-        );
-    }
+    push_text_subtitle_outputs(&mut args, Some(plan), temp_dir, subtitles, &segment_seconds);
 
     args
 }
 
 fn adaptive_video_filter_complex(
     input: &str,
+    seek_seconds: f32,
     plan: &PlaybackPlan,
     ladder: &AdaptiveLadderPlan,
 ) -> String {
@@ -838,6 +938,7 @@ fn adaptive_video_filter_complex(
     for rung in &ladder.rungs {
         parts.push(adaptive_video_filter_branch(
             input,
+            seek_seconds,
             &format!("[vsrc{}]", rung.id),
             &format!("[v{}]", rung.id),
             &rung.video,
@@ -849,6 +950,7 @@ fn adaptive_video_filter_complex(
 
 fn adaptive_video_filter_branch(
     input: &str,
+    seek_seconds: f32,
     source_label: &str,
     output_label: &str,
     output: &VideoOutputPlan,
@@ -869,11 +971,7 @@ fn adaptive_video_filter_branch(
         }
         Some(burn_in) if burn_in.mode == SubtitleBurnInMode::AssSsaExactStyle => {
             let mut chain = filters;
-            chain.push(format!(
-                "subtitles={}:si={}",
-                ffmpeg_filter_path(input),
-                ass_subtitle_filter_stream_index(burn_in)
-            ));
+            chain.push(ass_subtitle_filter(input, seek_seconds, burn_in));
             format!("{source_label}{}{output_label}", chain.join(","))
         }
         _ if filters.is_empty() => format!("{source_label}null{output_label}"),
@@ -1060,7 +1158,11 @@ struct VideoFilterArgs {
     vf: Option<String>,
 }
 
-fn planned_video_filter(input: &str, playback_plan: Option<&PlaybackPlan>) -> VideoFilterArgs {
+fn planned_video_filter(
+    input: &str,
+    seek_seconds: f32,
+    playback_plan: Option<&PlaybackPlan>,
+) -> VideoFilterArgs {
     let Some(plan) = playback_plan else {
         return VideoFilterArgs {
             video_map: selected_video_map(None),
@@ -1097,11 +1199,7 @@ fn planned_video_filter(input: &str, playback_plan: Option<&PlaybackPlan>) -> Vi
         }
         Some(burn_in) if burn_in.mode == SubtitleBurnInMode::AssSsaExactStyle => {
             let mut chain = filters;
-            chain.push(format!(
-                "subtitles={}:si={}",
-                ffmpeg_filter_path(input),
-                ass_subtitle_filter_stream_index(burn_in)
-            ));
+            chain.push(ass_subtitle_filter(input, seek_seconds, burn_in));
             VideoFilterArgs {
                 video_map: "[vout]".to_string(),
                 filter_complex: Some(format!("[{selected_video}]{}[vout]", chain.join(","))),
@@ -1125,6 +1223,25 @@ fn ass_subtitle_filter_stream_index(burn_in: &crate::playback::plan::SubtitleBur
     burn_in.filter_stream_index.unwrap_or(0).max(0)
 }
 
+fn ass_subtitle_filter(
+    input: &str,
+    seek_seconds: f32,
+    burn_in: &crate::playback::plan::SubtitleBurnInPlan,
+) -> String {
+    let render = format!(
+        "subtitles={}:si={}",
+        ffmpeg_filter_path(burn_in.external_path.as_deref().unwrap_or(input)),
+        ass_subtitle_filter_stream_index(burn_in),
+    );
+    if seek_seconds.abs() < f32::EPSILON {
+        return render;
+    }
+    // Input seeking starts the HLS job's frame clock at zero. libass reads its
+    // cues and animations on the source clock. Restore the job clock afterward.
+    let ticks = format!("round(({seek_seconds})/TB)");
+    format!("setpts=PTS+{ticks},{render},setpts=PTS-{ticks}")
+}
+
 fn image_subtitle_filter_label(burn_in: &crate::playback::plan::SubtitleBurnInPlan) -> String {
     if burn_in.external_path.is_some() {
         "1:0".to_string()
@@ -1133,18 +1250,32 @@ fn image_subtitle_filter_label(burn_in: &crate::playback::plan::SubtitleBurnInPl
     }
 }
 
-fn external_burn_in_input_path(playback_plan: Option<&PlaybackPlan>) -> Option<&str> {
-    playback_plan?
-        .video_output
-        .as_ref()?
-        .burn_in
-        .as_ref()?
-        .external_path
-        .as_deref()
+fn external_burn_in_input(playback_plan: Option<&PlaybackPlan>) -> Option<(&str, Option<i64>)> {
+    let burn_in = playback_plan?.video_output.as_ref()?.burn_in.as_ref()?;
+    if burn_in.mode == SubtitleBurnInMode::Image {
+        Some((
+            burn_in.external_path.as_deref()?,
+            burn_in.external_start_micros,
+        ))
+    } else {
+        None
+    }
 }
 
-fn push_external_burn_in_input_args(args: &mut Vec<String>, path: &str, seek_seconds: f32) {
-    if seek_seconds.abs() >= f32::EPSILON {
+fn push_external_burn_in_input_args(
+    args: &mut Vec<String>,
+    path: &str,
+    seek_seconds: f32,
+    start_micros: Option<i64>,
+) {
+    if let Some(start) = start_micros {
+        // Read bitmap display sets before the seek to reconstruct the active cue.
+        // Undo FFmpeg's standalone input normalization to retain authored times.
+        let offset = start as f64 / 1_000_000.0 - f64::from(seek_seconds);
+        if offset != 0.0 {
+            args.extend(["-itsoffset".into(), offset.to_string()]);
+        }
+    } else if seek_seconds.abs() >= f32::EPSILON {
         args.extend(
             [
                 "-itsoffset".to_string(),
@@ -1158,11 +1289,98 @@ fn push_external_burn_in_input_args(args: &mut Vec<String>, path: &str, seek_sec
     args.extend(["-i".to_string(), path.to_string()]);
 }
 
-fn text_subtitle_input_index(playback_plan: Option<&PlaybackPlan>) -> usize {
-    if external_burn_in_input_path(playback_plan).is_some() {
+fn push_text_subtitle_input_args(
+    args: &mut Vec<String>,
+    input: &str,
+    seek_seconds: f32,
+    subtitles: &[SubtitleInfo],
+) {
+    let Some(subtitle) = subtitles.first() else {
+        return;
+    };
+    if let Some((path, demuxer)) = subtitle.external_input() {
+        let origin = subtitle
+            .external_seek_seconds
+            .unwrap_or(f64::from(seek_seconds));
+        // At zero, -copyts keeps timestamps from the sidecar input even after
+        // -ss drops expired cues. Shift the surviving cues to the copied clock.
+        if origin < 0.0 || (seek_seconds.abs() < f32::EPSILON && origin > 0.0) {
+            args.extend(["-itsoffset".into(), (-origin).to_string()]);
+        }
+        args.extend([
+            "-ss".into(),
+            origin.max(0.0).to_string(),
+            "-protocol_whitelist".into(),
+            "file".into(),
+            "-f".into(),
+            demuxer.into(),
+            "-i".into(),
+            path.to_owned(),
+        ]);
+    } else {
+        args.extend([
+            "-itsoffset".into(),
+            format!("-{seek_seconds}"),
+            "-ss".into(),
+            seek_seconds.to_string(),
+            "-i".into(),
+            input.to_owned(),
+        ]);
+    }
+}
+
+fn push_text_subtitle_outputs(
+    args: &mut Vec<String>,
+    plan: Option<&PlaybackPlan>,
+    temp_dir: &Path,
+    subtitles: &[SubtitleInfo],
+    segment_seconds: &str,
+) {
+    let input_index = if external_burn_in_input(plan).is_some() {
         2
     } else {
         1
+    };
+    for (idx, subtitle) in subtitles.iter().enumerate() {
+        args.extend([
+            "-map".into(),
+            format!("{input_index}:{}", subtitle.stream_index),
+            "-c:s".into(),
+            "webvtt".into(),
+        ]);
+        if subtitle.external_path.is_some() {
+            // Some text demuxers emit expired cues before a cue spanning the seek.
+            // Drop expired packets without changing their bytes, then clip the spanning cue.
+            args.extend([
+                "-bsf:s".into(),
+                concat!(
+                    r"noise=amount=0:drop=lte(pts+duration\,0),",
+                    r"setts=pts=max(PTS\,0):dts=max(DTS\,0):duration=DURATION+min(PTS\,0)"
+                )
+                .into(),
+                "-avoid_negative_ts".into(),
+                "disabled".into(),
+            ]);
+        }
+        let playlist = temp_dir.join(format!("sub_{idx}.m3u8"));
+        let segment = temp_dir.join(format!("sub_{idx}_%05d.vtt"));
+        args.extend([
+            "-f".into(),
+            "segment".into(),
+            "-segment_time".into(),
+            segment_seconds.to_owned(),
+            "-segment_format".into(),
+            "webvtt".into(),
+            "-segment_list".into(),
+            ffmpeg_path(&playlist),
+            "-segment_list_type".into(),
+            "m3u8".into(),
+            "-segment_list_flags".into(),
+            "live".into(),
+            "-segment_list_size".into(),
+            "0".into(),
+            ffmpeg_path(&segment),
+        ]);
     }
 }
 
@@ -1584,6 +1802,44 @@ fn direct_stream_video_bitstream_filter(
     .then_some("h264_mp4toannexb")
 }
 
+async fn probe_bitmap_start(path: &str) -> Option<i64> {
+    let output = time::timeout(
+        Duration::from_secs(3),
+        Command::new("ffprobe")
+            .kill_on_drop(true)
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-analyzeduration",
+                "0",
+                "-probesize",
+                "2048",
+                "-show_entries",
+                "format=start_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let start = std::str::from_utf8(&output.stdout).ok()?.trim();
+    if start == "N/A" {
+        return Some(0);
+    }
+    let start = start.parse::<f64>().ok()?;
+    start
+        .is_finite()
+        .then(|| (start * 1_000_000.0).round() as i64)
+}
+
 async fn probe_video_fps(path: &str) -> Option<f64> {
     let output = Command::new("ffprobe")
         .arg("-v")
@@ -1720,6 +1976,8 @@ async fn detect_text_subtitles(
             is_default,
             is_forced,
             is_hearing_impaired,
+            external_path: None,
+            external_seek_seconds: None,
         });
     }
 
@@ -1992,6 +2250,7 @@ mod tests {
                 stream_index,
                 filter_stream_index: None,
                 external_path: None,
+                external_start_micros: None,
                 codec: codec.to_string(),
                 mode,
                 reason: "selected_subtitle_requires_video_burn_in".to_string(),
@@ -2281,6 +2540,18 @@ mod tests {
             audio_strategy: AdaptiveAudioStrategy::PerRung,
             reasons: vec!["adaptive_ladder_source_aware".to_string()],
         });
+        plan.subtitle_action = StreamAction::ConvertTextToWebvtt;
+        let subtitle_path = temp.path().join("chosen text.srt");
+        let subtitles = [SubtitleInfo {
+            stream_index: 0,
+            language: None,
+            title: None,
+            is_default: false,
+            is_forced: false,
+            is_hearing_impaired: false,
+            external_path: Some(subtitle_path.to_string_lossy().into_owned()),
+            external_seek_seconds: None,
+        }];
 
         let args = build_transcode_ffmpeg_args(
             "/media/source.mkv",
@@ -2288,7 +2559,7 @@ mod tests {
             Some(&plan),
             &layout,
             temp.path(),
-            &[],
+            &subtitles,
             24.0,
         );
 
@@ -2313,6 +2584,10 @@ mod tests {
         assert_arg_pair(&args, "-hls_fmp4_init_filename", "init_%v.mp4");
         assert_arg_pair(&args, "-master_pl_name", "master.m3u8");
         assert_arg_pair(&args, "-var_stream_map", "v:0,a:0 v:1,a:1");
+        assert_arg_pair(&args, "-i", &subtitle_path.to_string_lossy());
+        assert_arg_pair(&args, "-map", "1:0");
+        assert_arg_pair(&args, "-c:s", "webvtt");
+        assert_arg_absent(&args, "-itsoffset");
         assert!(
             args.iter().any(|arg| arg.ends_with("seg_%v_%05d.m4s")),
             "{args:?}"
@@ -2424,6 +2699,8 @@ mod tests {
             is_default: true,
             is_forced: false,
             is_hearing_impaired: false,
+            external_path: None,
+            external_seek_seconds: None,
         }];
 
         let args = build_transcode_ffmpeg_args(
@@ -2443,6 +2720,32 @@ mod tests {
             !args
                 .windows(2)
                 .any(|pair| pair[0] == "-map" && pair[1] == "1:s:0")
+        );
+
+        let subtitle_path = temp.path().join("chosen text.vtt");
+        let sidecar = SubtitleInfo {
+            stream_index: 0,
+            external_path: Some(subtitle_path.to_string_lossy().into_owned()),
+            ..subtitles[0].clone()
+        };
+        let args = build_transcode_ffmpeg_args(
+            "/media/source.mkv",
+            &params,
+            Some(&plan),
+            &layout,
+            temp.path(),
+            &[sidecar],
+            24.0,
+        );
+        assert_arg_pair(&args, "-i", &subtitle_path.to_string_lossy());
+        assert_arg_pair(&args, "-map", "1:0");
+        assert_arg_pair(&args, "-protocol_whitelist", "file");
+        assert_arg_absent(&args, "-itsoffset");
+        assert_eq!(
+            args.iter()
+                .filter(|arg| *arg == "/media/source.mkv")
+                .count(),
+            1
         );
     }
 
@@ -2502,6 +2805,7 @@ mod tests {
                 stream_index: 2,
                 filter_stream_index: None,
                 external_path: None,
+                external_start_micros: None,
                 codec: "hdmv_pgs_subtitle".to_string(),
                 mode: SubtitleBurnInMode::Image,
                 reason: "selected_subtitle_requires_video_burn_in".to_string(),

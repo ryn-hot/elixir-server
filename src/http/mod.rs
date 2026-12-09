@@ -658,6 +658,47 @@ pub fn router(state: AppState) -> Router {
             get(handlers::playback::session_diagnostics),
         )
         .route(
+            "/api/v1/sessions/:id/subtitle-tracks",
+            get(handlers::playback::conveniences::subtitle_tracks),
+        )
+        .route(
+            "/api/v1/sessions/:id/subtitles/select",
+            post(handlers::playback::conveniences::switching::select),
+        )
+        .route(
+            "/api/v1/sessions/:id/subtitles/search",
+            post(handlers::playback::conveniences::search::search),
+        )
+        .route(
+            "/api/v1/sessions/:id/subtitles/download",
+            post(handlers::playback::conveniences::search::download),
+        )
+        .route(
+            "/api/v1/sessions/:id/subtitles/timing",
+            post(handlers::playback::conveniences::timing::start),
+        )
+        .route(
+            "/api/v1/sessions/:id/subtitles/timing/:job_id",
+            get(handlers::playback::conveniences::timing::status)
+                .delete(handlers::playback::conveniences::timing::cancel),
+        )
+        .route(
+            "/api/v1/sessions/:id/subtitles/timing/:job_id/apply",
+            post(handlers::playback::conveniences::timing::apply),
+        )
+        .route(
+            "/api/v1/sessions/:id/subtitle-files/:asset_id",
+            get(handlers::playback::conveniences::managed_subtitle),
+        )
+        .route(
+            "/api/v1/sessions/:id/timeline-previews",
+            get(handlers::playback::conveniences::timeline),
+        )
+        .route(
+            "/api/v1/sessions/:id/timeline-previews/:revision/:page",
+            get(handlers::playback::conveniences::timeline_page),
+        )
+        .route(
             "/api/v1/sessions/:id/poll",
             get(handlers::playback::poll_session),
         )

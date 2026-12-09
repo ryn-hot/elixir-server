@@ -331,6 +331,7 @@ pub(super) fn route_allowed(lane: Lane, method: &Method, path: &str) -> bool {
                 | ["api", "v1", "profile", "playback" | "playback-interactions"]
                 | ["api", "v1", "sessions", _]
                 | ["api", "v1", "sessions", _, "resume" | "poll"]
+                | ["api", "v1", "sessions", _, "subtitle-tracks"]
                 | ["stream", "direct", _]
                 | ["stream", "subtitle", _, _]
                 | ["sessions", _, _]
@@ -340,6 +341,7 @@ pub(super) fn route_allowed(lane: Lane, method: &Method, path: &str) -> bool {
             ["api", "v1", "auth", "logout"]
                 | ["api", "v1", "profiles", _, "select"]
                 | ["api", "v1", "play"]
+                | ["api", "v1", "sessions", _, "subtitles", "select"]
                 | [
                     "api",
                     "v1",
